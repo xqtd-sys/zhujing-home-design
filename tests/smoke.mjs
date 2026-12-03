@@ -171,7 +171,7 @@ async function run() {
   ).data
   const assets = expectStatus(await request('/furniture-assets', { token: tokenA }), 200, 'furniture assets').data
   assert.ok(categories.length >= 4, 'expected seeded furniture categories')
-  const sofa = assets.find((asset) => asset.name === '沙发')
+  const sofa = assets.find((asset) => asset.name.includes('沙发'))
   assert.ok(sofa, 'expected seeded sofa asset')
   steps.push('furniture catalog')
 
@@ -280,10 +280,11 @@ async function run() {
     const end = corners[(index + 1) % corners.length]
     await page.mouse.move(drawingBounds.x + start[0], drawingBounds.y + start[1])
     await page.mouse.down()
-    // Deliberately drag off axis, then lock it without moving the mouse again.
+    // Deliberately drag well off axis (beyond the 6° auto-snap tolerance), then lock it
+    // without moving the mouse again.
     await page.mouse.move(
-      drawingBounds.x + end[0] + (index % 2 ? 25 : 0),
-      drawingBounds.y + end[1] + (index % 2 ? 0 : 25),
+      drawingBounds.x + end[0] + (index % 2 ? 60 : 0),
+      drawingBounds.y + end[1] + (index % 2 ? 0 : 60),
       { steps: 8 },
     )
     const freePreview = index === 0 ? await drawingPreview() : null
@@ -450,7 +451,8 @@ async function run() {
   assert.equal(await page.getByRole('button', { name: '保存', exact: true }).isEnabled(), false)
   assert.equal(await page.getByRole('button', { name: '撤销', exact: true }).isEnabled(), false)
   steps.push('right-click cancels wall and room drafts without changing completed objects or history')
-  await page.getByRole('button', { name: '沙发', exact: true }).dblclick()
+  await page.getByRole('button', { name: '家具', exact: true }).click()
+  await page.getByRole('button', { name: /三人沙发/ }).first().dblclick()
   await page.getByText('4 面墙 · 2 个门窗 · 1 个房间 · 2 件家具', { exact: true }).waitFor()
   await page.getByRole('button', { name: '撤销', exact: true }).click()
   await page.getByText('4 面墙 · 2 个门窗 · 1 个房间 · 1 件家具', { exact: true }).waitFor()
@@ -530,13 +532,14 @@ async function run() {
     mobileLayout.pageWidth <= mobileLayout.viewportWidth,
     `mobile editor must not overflow horizontally: ${JSON.stringify(mobileLayout)}`,
   )
-  await page.getByText('4 面墙 · 2 个门窗 · 1 个房间 · 2 件家具', { exact: true }).waitFor()
+  await page.getByText('4 面墙 · 2 个门窗 · 1 个房间 · 2 件家具', { exact: true }).waitFor({ state: 'attached' })
   await captureDesign('editor-mobile')
   assert.deepEqual(browserErrors, [], `browser page errors: ${browserErrors.join('; ')}`)
   steps.push('browser login, editor restore, and 3D preview')
 
   await page.setViewportSize({ width: 1440, height: 900 })
-  await page.getByRole('button', { name: '沙发', exact: true }).dblclick()
+  await page.getByRole('button', { name: '家具', exact: true }).click()
+  await page.getByRole('button', { name: /三人沙发/ }).first().dblclick()
   await page.getByText('4 面墙 · 2 个门窗 · 1 个房间 · 3 件家具', { exact: true }).waitFor()
   await page.route('**/api/v1/plans/*', async (route) => {
     if (route.request().method() === 'PUT') {
@@ -597,10 +600,12 @@ async function run() {
     await saveGate
     await route.fulfill({ response })
   })
-  await page.getByRole('button', { name: '沙发', exact: true }).dblclick()
+  await page.getByRole('button', { name: '家具', exact: true }).click()
+  await page.getByRole('button', { name: /三人沙发/ }).first().dblclick()
   await page.getByRole('button', { name: '保存', exact: true }).click()
   await saveStarted
-  await page.getByRole('button', { name: '沙发', exact: true }).dblclick()
+  await page.getByRole('button', { name: '家具', exact: true }).click()
+  await page.getByRole('button', { name: /三人沙发/ }).first().dblclick()
   releaseSave()
   await page.getByText('已保存提交的版本，后续修改已保留为草稿', { exact: true }).waitFor()
   await page.getByText('4 面墙 · 2 个门窗 · 1 个房间 · 4 件家具', { exact: true }).waitFor()
@@ -618,7 +623,8 @@ async function run() {
       throw new DOMException('Storage full', 'QuotaExceededError')
     }
   })
-  await page.getByRole('button', { name: '沙发', exact: true }).dblclick()
+  await page.getByRole('button', { name: '家具', exact: true }).click()
+  await page.getByRole('button', { name: /三人沙发/ }).first().dblclick()
   await page.getByText('本地草稿保存失败，请及时点击保存', { exact: true }).waitFor()
   await page.getByRole('button', { name: '我的设计', exact: true }).click()
   await page.getByText(/本地草稿保存失败，离开将丢失/).waitFor()

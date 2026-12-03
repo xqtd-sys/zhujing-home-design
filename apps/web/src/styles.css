@@ -1320,6 +1320,18 @@ a:hover {
   min-width: 0;
   height: calc(100vh - 64px);
 }
+/* 3D 模式：收起左右侧栏，把整块宽度让给 3D 画布 */
+.workspace.three-mode {
+  grid-template-columns: 0 minmax(0, 1fr) 0;
+}
+.workspace.three-mode .sidebar {
+  padding-left: 0;
+  padding-right: 0;
+  border: 0;
+  overflow: hidden;
+  opacity: 0;
+  pointer-events: none;
+}
 .sidebar {
   background: #fff;
   padding: 24px 18px;
@@ -1398,6 +1410,35 @@ a:hover {
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 9px;
 }
+.asset-filters {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.asset-category-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.asset-category-tabs button {
+  padding: 3px 9px;
+  border: 1px solid #e2e7df;
+  border-radius: 999px;
+  background: #f8f8f3;
+  color: #586750;
+  font-size: 11px;
+  line-height: 18px;
+  cursor: pointer;
+}
+.asset-category-tabs button:hover {
+  border-color: #9ab38e;
+}
+.asset-category-tabs button.active {
+  border-color: #2f4a3c;
+  background: #2f4a3c;
+  color: #fff;
+}
 .asset-placeholder {
   display: flex;
   flex-direction: column;
@@ -1447,10 +1488,10 @@ a:hover {
   flex-direction: column;
 }
 .editor-toolbar {
-  display: flex;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
   align-items: center;
-  flex-wrap: wrap;
-  gap: 14px;
+  gap: 6px 14px;
   min-height: 58px;
   padding: 6px 18px;
   border-bottom: 1px solid #e2e7df;
@@ -1482,12 +1523,77 @@ a:hover {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
+  justify-content: flex-end;
   gap: 4px;
-  margin-left: auto;
+  min-width: 0;
   white-space: nowrap;
 }
 .toolbar-actions .el-button {
   font-size: 12px;
+  margin-left: 0;
+}
+/* 工具栏按「编辑 / 导入 / 导出 / 历史」分组，用细竖线分隔 */
+.toolbar-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding-right: 8px;
+  border-right: 1px solid #e2e7df;
+}
+.toolbar-group:last-of-type {
+  padding-right: 0;
+  border-right: 0;
+}
+.toolbar-group-label {
+  font-size: 10px;
+  color: #98a292;
+  letter-spacing: 1px;
+  margin-right: 2px;
+}
+/* 中等屏幕收起分组文字，避免工具栏把视图切换挤到单独一行 */
+@media (max-width: 1500px) {
+  .editor-toolbar {
+    gap: 4px 10px;
+    padding: 6px 12px;
+  }
+  .toolbar-group-label {
+    display: none;
+  }
+  .toolbar-group {
+    gap: 3px;
+    padding-right: 6px;
+  }
+  .toolbar-actions {
+    gap: 3px;
+  }
+  .mode-button {
+    padding: 7px 12px;
+  }
+}
+@media (max-width: 1366px) {
+  .toolbar-actions .el-button {
+    padding: 6px 8px;
+  }
+  .toolbar-group {
+    padding-right: 4px;
+  }
+}
+@media (max-width: 1100px) {
+  .editor-toolbar {
+    gap: 3px 8px;
+    padding: 6px 8px;
+  }
+  .mode-switch {
+    padding: 2px;
+  }
+  .mode-button {
+    padding: 6px 9px;
+    font-size: 11px;
+  }
+  .toolbar-actions .el-button {
+    padding: 6px 7px;
+    margin-left: 0;
+  }
 }
 .canvas-stage {
   position: relative;
@@ -1614,14 +1720,30 @@ a:hover {
 }
 .property-field {
   display: grid;
-  grid-template-columns: 44px minmax(0, 1fr);
+  grid-template-columns: 64px minmax(0, 1fr);
   align-items: center;
   gap: 10px;
   color: #66775c;
   font-size: 12px;
 }
+.wall-defaults .property-field {
+  grid-template-columns: 88px minmax(0, 1fr);
+}
 .property-field .el-input-number {
   width: 100%;
+}
+.material-option {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.material-swatch {
+  display: inline-block;
+  width: 14px;
+  height: 14px;
+  border-radius: 3px;
+  border: 1px solid rgba(20, 32, 24, 0.18);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.35);
 }
 .status-card {
   display: flex;
@@ -2077,6 +2199,12 @@ a:hover {
 }
 .tool-guide p {
   margin: 10px 0 16px;
+}
+/* 左栏只留三行快捷键提示，长说明交给右栏 */
+.tool-shortcuts p {
+  margin: 4px 0;
+  font-size: 12px;
+  opacity: 0.82;
 }
 .tool-guide .guide-shortcuts {
   margin: 16px 0 0;

@@ -48,6 +48,7 @@ import {
   type Viewport,
 } from '../editor/geometry'
 import { cloneReactive } from '../editor/clone'
+import { mixHex, resolveFloorMaterial, resolveWallMaterial } from '../editor/materials'
 import { openingStyleKey, type OpeningPreset } from '../editor/opening-presets'
 
 type CanvasBackground = { src: string; x: number; y: number; width: number; height: number; opacity: number }
@@ -669,12 +670,52 @@ function furnitureAsset(assetId: string) {
   return assets.getById(assetId)
 }
 
+function wallMaterialDefinition(wall: PlanDocument['walls'][number]) {
+  return resolveWallMaterial(wall, props.document.settings)
+}
+
+/** 2D 平面图里墙面用材质色淡化显示，保持图纸的可读性。 */
+function wallDisplayColor(wall: PlanDocument['walls'][number]) {
+  return mixHex(wallMaterialDefinition(wall).color, '#45565f', 0.72)
+}
+
+function wallOutlineColor(wall: PlanDocument['walls'][number]) {
+  return mixHex(wallMaterialDefinition(wall).color, '#1b262c', 0.86)
+}
+
+function roomFloorDefinition(room: PlanDocument['rooms'][number]) {
+  return resolveFloorMaterial(room, props.document.settings)
+}
+
+function roomDisplayColor(room: PlanDocument['rooms'][number]) {
+  return mixHex(roomFloorDefinition(room).color, '#ffffff', 0.4)
+}
+
+function roomStrokeColor(room: PlanDocument['rooms'][number]) {
+  return mixHex(roomFloorDefinition(room).color, '#4f646d', 0.55)
+}
+
 function furnitureDetailPath(assetId: string) {
-  const name = furnitureAsset(assetId)?.name
-  if (name === '沙发') return 'M10 15H90V35H10Z M10 38H48V86H10Z M52 38H90V86H52Z M2 25H9V88H2Z M91 25H98V88H91Z'
-  if (name === '床') return 'M7 6H93V94H7Z M12 12H46V30H12Z M54 12H88V30H54Z M7 38H93 M7 82H93'
-  if (name === '餐桌') return 'M18 18H82V82H18Z M25 3H43V15H25Z M57 3H75V15H57Z M25 85H43V97H25Z M57 85H75V97H57Z'
-  if (name === '柜子') return 'M5 8H95V92H5Z M50 8V92 M44 42V58 M56 42V58'
+  const asset = furnitureAsset(assetId)
+  const type = asset?.primitiveType ?? ''
+  if (type === 'sofa' || (!type && asset?.name === '沙发'))
+    return 'M10 15H90V35H10Z M10 38H48V86H10Z M52 38H90V86H52Z M2 25H9V88H2Z M91 25H98V88H91Z'
+  if (type === 'bed' || (!type && asset?.name === '床'))
+    return 'M7 6H93V94H7Z M12 12H46V30H12Z M54 12H88V30H54Z M7 38H93 M7 82H93'
+  if (type === 'table' || (!type && asset?.name === '餐桌'))
+    return 'M18 18H82V82H18Z M25 3H43V15H25Z M57 3H75V15H57Z M25 85H43V97H25Z M57 85H75V97H57Z'
+  if (type === 'cabinet' || (!type && asset?.name === '柜子')) return 'M5 8H95V92H5Z M50 8V92 M44 42V58 M56 42V58'
+  if (type === 'chair') return 'M15 15H85V30H15Z M18 30H82V88H18Z M18 88V96 M82 88V96'
+  if (type === 'lamp') return 'M50 50m-16 0a16 16 0 1 0 32 0a16 16 0 1 0 -32 0 M50 34V6 M40 94H60'
+  if (type === 'rug') return 'M2 2H98V98H2Z M8 8H92V92H8Z'
+  if (type === 'fridge') return 'M10 5H90V95H10Z M10 35H90 M82 14V26 M82 44V62'
+  if (type === 'washer') return 'M8 8H92V92H8Z M50 54m-20 0a20 20 0 1 0 40 0a20 20 0 1 0 -40 0 M20 18H80'
+  if (type === 'toilet') return 'M30 4H70V30H30Z M22 30H78V58Q78 94 50 94Q22 94 22 58Z'
+  if (type === 'sink') return 'M4 28H96V72H4Z M22 38H78V66H22Z M50 28V10H72'
+  if (type === 'shower') return 'M4 4H96V96H4Z M4 4H22V96H4Z M50 18m-10 0a10 10 0 1 0 20 0a10 10 0 1 0 -20 0'
+  if (type === 'bathtub') return 'M2 14H98V86H2Z M14 26H86V72H14Z M92 14V4H76'
+  if (type === 'desk') return 'M4 18H96V46H4Z M66 46H96V92H66Z M72 60H90'
+  if (type === 'shelf') return 'M5 5H95V95H5Z M5 30H95 M5 55H95 M5 80H95'
   return 'M8 8H92V92H8Z'
 }
 
@@ -691,6 +732,18 @@ function openingSymbol(opening: PlanDocument['openings'][number]) {
 
 function openingWallThickness(opening: PlanDocument['openings'][number]) {
   return props.document.walls.find((wall) => wall.id === opening.wallId)?.thickness ?? 20
+}
+
+/**
+ * 单开门弧线的半径：取门洞宽度与墙段可用长度（铰链到墙段末端）的较小值，
+ * 避免半径过大把弧线画到墙外、压住尺寸文字和房间面积。
+ */
+function doorSwingRadius(opening: PlanDocument['openings'][number]) {
+  const wall = props.document.walls.find((item) => item.id === opening.wallId)
+  if (!wall) return opening.width
+  const wallLength = Math.hypot(wall.end.x - wall.start.x, wall.end.y - wall.start.y)
+  const available = Math.max(0, wallLength - opening.offset)
+  return Math.max(opening.width * 0.55, Math.min(opening.width, available || opening.width))
 }
 
 function finishRoom() {
@@ -1870,7 +1923,7 @@ function onWindowMouseUp() {
 
 function locateDesign() {
   stopPanning()
-  viewport.value = clampViewportToNonNegative(fitDocumentViewport(props.document, width.value, height.value))
+  viewport.value = fitDocumentViewport(props.document, width.value, height.value)
 }
 
 function resetViewport() {
@@ -2038,8 +2091,8 @@ onBeforeUnmount(() => {
             :config="{
               points: flattenPoints(room.polygon),
               closed: true,
-              fill: room.id === selectedRoomId ? '#d4edf0' : '#e9f1f5',
-              stroke: room.id === selectedRoomId ? '#0e9d8c' : '#c3d0d9',
+              fill: room.id === selectedRoomId ? '#d4edf0' : roomDisplayColor(room),
+              stroke: room.id === selectedRoomId ? '#0e9d8c' : roomStrokeColor(room),
               strokeWidth: 2 / viewport.zoom,
               opacity: 0.72,
               listening: tool === 'select',
@@ -2069,7 +2122,7 @@ onBeforeUnmount(() => {
           :key="`${wall.id}-outline`"
           :config="{
             points: [wall.start.x, wall.start.y, wall.end.x, wall.end.y],
-            stroke: '#2b3740',
+            stroke: wallOutlineColor(wall),
             strokeWidth: wall.thickness + 2 / viewport.zoom,
             lineCap: 'square',
             listening: false,
@@ -2080,7 +2133,7 @@ onBeforeUnmount(() => {
           :key="wall.id"
           :config="{
             points: [wall.start.x, wall.start.y, wall.end.x, wall.end.y],
-            stroke: wall.id === selectedWallId || isAreaWall(wall.id) ? '#0e9d8c' : '#45565f',
+            stroke: wall.id === selectedWallId || isAreaWall(wall.id) ? '#0e9d8c' : wallDisplayColor(wall),
             strokeWidth: wall.thickness,
             lineCap: 'square',
             hitStrokeWidth: Math.max(wall.thickness, 18),
@@ -2247,7 +2300,7 @@ onBeforeUnmount(() => {
                   }"
                 />
               </template>
-              <!-- 单开门 -->
+              <!-- 单开门（弧线半径不超过门宽与墙段可用长度） -->
               <template v-else>
                 <v-line
                   :config="{
@@ -2258,7 +2311,7 @@ onBeforeUnmount(() => {
                 />
                 <v-line
                   :config="{
-                    points: [0, 0, 0, opening.width],
+                    points: [0, 0, 0, doorSwingRadius(opening)],
                     stroke: opening.id === selectedOpeningId ? '#0e9d8c' : '#b9763c',
                     strokeWidth: 3 / viewport.zoom,
                     lineCap: 'round',
@@ -2266,7 +2319,7 @@ onBeforeUnmount(() => {
                 />
                 <v-path
                   :config="{
-                    data: `M${opening.width} 0 A${opening.width} ${opening.width} 0 0 1 0 ${opening.width}`,
+                    data: `M${doorSwingRadius(opening)} 0 A${doorSwingRadius(opening)} ${doorSwingRadius(opening)} 0 0 1 0 ${doorSwingRadius(opening)}`,
                     stroke: opening.id === selectedOpeningId ? '#0e9d8c' : '#c89a72',
                     strokeWidth: 1.2 / viewport.zoom,
                     dash: [5 / viewport.zoom, 5 / viewport.zoom],
@@ -2275,16 +2328,28 @@ onBeforeUnmount(() => {
               </template>
             </template>
             <template v-else>
-              <!-- 推拉窗 -->
+              <!-- 推拉窗：整扇窗先铺满墙厚，两片窗扇分别居中在 ±t/4 处，不再整体偏移 -->
               <template v-if="openingStyleKey(opening) === 'window-sliding'">
                 <v-rect
                   :config="{
                     x: 0,
                     y: -openingWallThickness(opening) / 2,
+                    width: opening.width,
+                    height: openingWallThickness(opening),
+                    fill: '#e8f6fa',
+                    opacity: 0.95,
+                    stroke: opening.id === selectedOpeningId ? '#0e9d8c' : '#3f8ea6',
+                    strokeWidth: 1.1 / viewport.zoom,
+                  }"
+                />
+                <v-rect
+                  :config="{
+                    x: 0,
+                    y: -openingWallThickness(opening) / 4 - openingWallThickness(opening) * 0.18,
                     width: opening.width * 0.62,
-                    height: openingWallThickness(opening) / 2,
+                    height: openingWallThickness(opening) * 0.36,
                     fill: '#bfe6f0',
-                    opacity: 0.9,
+                    opacity: 0.95,
                     stroke: opening.id === selectedOpeningId ? '#0e9d8c' : '#3f8ea6',
                     strokeWidth: 1.1 / viewport.zoom,
                   }"
@@ -2292,11 +2357,11 @@ onBeforeUnmount(() => {
                 <v-rect
                   :config="{
                     x: opening.width * 0.38,
-                    y: 0,
+                    y: openingWallThickness(opening) / 4 - openingWallThickness(opening) * 0.18,
                     width: opening.width * 0.62,
-                    height: openingWallThickness(opening) / 2,
+                    height: openingWallThickness(opening) * 0.36,
                     fill: '#bfe6f0',
-                    opacity: 0.9,
+                    opacity: 0.95,
                     stroke: opening.id === selectedOpeningId ? '#0e9d8c' : '#3f8ea6',
                     strokeWidth: 1.1 / viewport.zoom,
                   }"
@@ -2424,7 +2489,7 @@ onBeforeUnmount(() => {
               y: -furniture.depth / 2,
               width: furniture.width,
               height: furniture.depth,
-              fill: furnitureAsset(furniture.assetId)?.color ?? '#9aa69d',
+              fill: furniture.color ?? furnitureAsset(furniture.assetId)?.color ?? '#9aa69d',
               stroke: isFurnitureSelected(furniture.id) ? '#0e9d8c' : '#566771',
               strokeWidth: (isFurnitureSelected(furniture.id) ? 2.5 : 1.2) / viewport.zoom,
               cornerRadius: 6 / viewport.zoom,

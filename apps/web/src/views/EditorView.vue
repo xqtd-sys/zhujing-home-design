@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ArrowLeft, Check, Delete, DocumentCopy, Download, MagicStick, Picture, RefreshLeft, RefreshRight } from '@element-plus/icons-vue'
+import { ArrowDown, ArrowLeft, Check, Delete, DocumentCopy, Download, MagicStick, RefreshLeft, RefreshRight, Search } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from 'vue-router'
@@ -11,8 +11,10 @@ import OpeningPreview from '../components/OpeningPreview.vue'
 import PlanImportDialog from '../components/PlanImportDialog.vue'
 import ThemeToggle from '../components/ThemeToggle.vue'
 import { cloneReactive } from '../editor/clone'
+import { FLOOR_MATERIALS, FURNITURE_MATERIALS, WALL_MATERIALS } from '../editor/materials'
 import { DOOR_PRESETS, WINDOW_PRESETS, openingStyleKey, presetsFor, type OpeningPreset } from '../editor/opening-presets'
 import { applyRecognizedFloorplan, type RecognizedFloorplan } from '../editor/plan-recognition'
+import { downloadPlanSvg, printPlanAsPdf } from '../editor/plan-export'
 import type { PlanBackgroundPatch } from '../editor/plan-recognition-image'
 import { draftKey, readDraft, type PlanDraft } from '../editor/drafts'
 import {
@@ -56,6 +58,8 @@ type PlanBackground = { src: string; x: number; y: number; width: number; height
 const background = ref<PlanBackground | null>(null)
 const bgInput = ref<HTMLInputElement | null>(null)
 const importDialogOpen = ref(false)
+/** 识别进行中：工具栏按钮显示 loading + 「识别中…」。 */
+const recognizing = ref(false)
 const threePreview = ref<{ exportPng: (filename?: string) => void } | null>(null)
 const magnetEnabled = ref(true)
 try {
@@ -249,6 +253,43 @@ function exportPng() {
   else threePreview.value?.exportPng(name)
   ElMessage.success('已导出 PNG')
 }
+
+function planExportOptions() {
+  const name = (plan.value?.name ?? '设计方案').replace(/[\\/:*?"<>|]/g, '_')
+  return { name, title: plan.value?.name ?? '设计方案', revision: plan.value?.revision ?? 1 }
+}
+
+function exportSvg() {
+  if (!plan.value) return
+  if (activeMode.value !== '2d') {
+    ElMessage.warning('请切换到 2D 编辑后导出施工图')
+    return
+  }
+  const { name, title, revision } = planExportOptions()
+  const result = downloadPlanSvg(plan.value.documentJson, name, { title, revision })
+  ElMessage.success(`已导出 SVG（A3 · ${result.scaleLabel}）`)
+}
+
+function exportPdf() {
+  if (!plan.value) return
+  if (activeMode.value !== '2d') {
+    ElMessage.warning('请切换到 2D 编辑后导出施工图')
+    return
+  }
+  const { name, title, revision } = planExportOptions()
+  try {
+    printPlanAsPdf(plan.value.documentJson, name, { title, revision })
+    ElMessage.info('已打开打印窗口，选择「另存为 PDF」即可')
+  } catch (error) {
+    ElMessage.warning(error instanceof Error ? error.message : '导出窗口被浏览器拦截')
+  }
+}
+
+function handleExport(command: 'png' | 'svg' | 'pdf') {
+  if (command === 'png') exportPng()
+  else if (command === 'svg') exportSvg()
+  else exportPdf()
+}
 const canvas = ref<InstanceType<typeof FloorplanCanvas> | null>(null)
 const ThreePreview = defineAsyncComponent(() => import('../components/ThreePreview.vue'))
 const selectedRoom = computed(() => {
@@ -301,6 +342,20 @@ const selectionHud = computed(() => {
   return ''
 })
 const visibleAssets = computed(() => assetCatalog.items)
+
+/** 素材库分类与搜索：分类 Tab + 关键词都走后端过滤，后端不可用时由 store 回退到内置目录。 */
+const activeAssetCategory = ref<string>('all')
+const assetKeyword = ref('')
+let assetQueryTimer: ReturnType<typeof setTimeout> | undefined
+watch([activeAssetCategory, assetKeyword], () => {
+  if (assetQueryTimer) clearTimeout(assetQueryTimer)
+  assetQueryTimer = setTimeout(() => {
+    void assetCatalog.load({
+      categoryId: activeAssetCategory.value === 'all' ? undefined : activeAssetCategory.value,
+      keyword: assetKeyword.value.trim() || undefined,
+    })
+  }, 220)
+})
 
 /** 左侧素材面板标题跟随当前工具。 */
 const libraryTitle = computed(() => {
@@ -549,6 +604,23 @@ function updateFurnitureNumber(field: 'width' | 'depth' | 'height' | 'rotation',
   updateSelectedFurniture({ [field]: field === 'rotation' ? ((value % 360) + 360) % 360 : value })
 }
 
+/** 家具自定义颜色；清空后回到素材默认色。 */
+function updateFurnitureColor(value: string | null) {
+  updateSelectedFurniture({ color: value ?? undefined })
+}
+
+/** 家具表面材质；清空后回到素材默认表面处理。 */
+function updateFurnitureMaterial(value: string | null) {
+  if (!plan.value || !selectedFurniture.value) return
+  recordHistory()
+  const document = cloneReactive(plan.value.documentJson)
+  const furniture = document.furniture.find((item) => item.id === selectedFurniture.value?.id)
+  if (!furniture) return
+  if (value) furniture.materialId = value
+  else delete furniture.materialId
+  plan.value.documentJson = document
+}
+
 /** 家具 X/Y 精确输入：保持另一轴与其它属性不变。 */
 function updateFurnitureAxis(axis: 'x' | 'y', value?: number) {
   if (!plan.value || !selectedFurniture.value || value === undefined || Number.isNaN(value)) return
@@ -565,6 +637,19 @@ function updateWallDefault(key: 'thickness' | 'height', value?: number) {
   const parsed = PlanDocumentSchema.safeParse({ ...plan.value.documentJson, settings })
   if (!parsed.success) {
     ElMessage.warning(parsed.error.issues[0]?.message ?? '墙体规格无效')
+    return
+  }
+  recordHistory()
+  plan.value.documentJson = parsed.data
+}
+
+/** 新建墙/房间时使用的默认材质（写进 plan.settings）。 */
+function updateDefaultMaterial(key: 'defaultWallMaterialId' | 'defaultFloorMaterialId', value?: string) {
+  if (!plan.value || !value) return
+  const settings = { ...plan.value.documentJson.settings, [key]: value }
+  const parsed = PlanDocumentSchema.safeParse({ ...plan.value.documentJson, settings })
+  if (!parsed.success) {
+    ElMessage.warning(parsed.error.issues[0]?.message ?? '材质设置无效')
     return
   }
   recordHistory()
@@ -753,6 +838,18 @@ async function renameSelectedRoom() {
   plan.value.documentJson = document
 }
 
+/** 房间材质等属性（目前用于地面材质）。 */
+function updateSelectedRoom(patch: Partial<PlanDocument['rooms'][number]>) {
+  if (!plan.value || !selectedRoom.value) return
+  if (Object.values(patch).some((value) => value === undefined)) return
+  const document = cloneReactive(plan.value.documentJson)
+  const room = document.rooms.find((item) => item.id === selectedRoom.value?.id)
+  if (!room) return
+  recordHistory()
+  Object.assign(room, patch)
+  plan.value.documentJson = document
+}
+
 async function save() {
   if (!plan.value || saving.value) return
   const currentPlan = plan.value
@@ -851,7 +948,7 @@ onBeforeUnmount(() => {
         <ThemeToggle />
       </div>
     </header>
-    <main class="workspace">
+    <main class="workspace" :class="{ 'three-mode': activeMode === '3d' }">
       <aside class="sidebar left-panel" :class="{ 'assets-expanded': assetsExpanded }">
         <div class="panel-heading">绘制空间</div>
         <div class="tool-grid">
@@ -922,7 +1019,34 @@ onBeforeUnmount(() => {
           </template>
 
           <template v-else-if="activeTool === 'furniture'">
-            <div class="asset-grid">
+            <div class="asset-filters">
+              <el-input
+                v-model="assetKeyword"
+                size="small"
+                clearable
+                placeholder="搜索家具（如 沙发 / 床）"
+                :prefix-icon="Search"
+              />
+              <div class="asset-category-tabs" role="tablist">
+                <button
+                  type="button"
+                  :class="{ active: activeAssetCategory === 'all' }"
+                  @click="activeAssetCategory = 'all'"
+                >
+                  全部
+                </button>
+                <button
+                  v-for="category in assetCatalog.categories"
+                  :key="category.id"
+                  type="button"
+                  :class="{ active: activeAssetCategory === category.id }"
+                  @click="activeAssetCategory = category.id"
+                >
+                  {{ category.name }}
+                </button>
+              </div>
+            </div>
+            <div v-if="visibleAssets.length" class="asset-grid">
               <button
                 v-for="asset in visibleAssets"
                 :key="asset.id"
@@ -937,12 +1061,15 @@ onBeforeUnmount(() => {
                 <small aria-hidden="true">{{ asset.width }} × {{ asset.depth }} cm</small>
               </button>
             </div>
+            <p v-else class="tool-note">没有匹配的家具，换个关键词或分类试试。</p>
             <p class="tool-note">拖动素材到画布放置家具；也可以双击素材放到当前画布中心。</p>
           </template>
 
-          <div v-else class="tool-guide">
-            <strong>{{ toolGuide[0] }}</strong>
-            <p>{{ toolGuide[1] }}</p>
+          <div v-else class="tool-guide tool-shortcuts">
+            <strong>快捷键</strong>
+            <p>滚轮缩放 · 空格拖动画布</p>
+            <p>Ctrl+Z 撤销 · Ctrl+Y 重做</p>
+            <p>Ctrl+D 复制 · Delete 删除</p>
           </div>
         </div>
       </aside>
@@ -957,39 +1084,64 @@ onBeforeUnmount(() => {
             </button>
           </div>
           <div class="toolbar-actions">
-            <button
-              class="magnet-toggle"
-              :class="{ active: magnetEnabled }"
-              type="button"
-              :aria-pressed="magnetEnabled"
-              :title="magnetEnabled ? '自动吸附已开启，点击关闭' : '自动吸附已关闭，点击开启'"
-              @click="toggleMagnet"
-            >
-              <span class="magnet-dot" />磁吸 {{ magnetEnabled ? '开' : '关' }}
-            </button>
-            <button
-              class="magnet-toggle"
-              :class="{ active: showDimensions }"
-              type="button"
-              :aria-pressed="showDimensions"
-              :title="showDimensions ? '尺寸标注已显示，点击隐藏' : '尺寸标注已隐藏，点击显示'"
-              @click="toggleDimensions"
-            >
-              <span class="magnet-dot" />尺寸 {{ showDimensions ? '开' : '关' }}
-            </button>
-            <el-button text :icon="MagicStick" :disabled="activeMode !== '2d'" @click="openImportDialog"
-              >识别户型图</el-button
-            >
-            <el-button text :icon="Picture" :disabled="activeMode !== '2d'" @click="triggerBackgroundImport"
-              >导入底图</el-button
-            >
-            <el-button text :icon="Download" @click="exportPng">导出 PNG</el-button>
-            <el-button text :icon="RefreshLeft" :disabled="undoStack.length === 0" aria-label="撤销" @click="undo"
-              >撤销</el-button
-            >
-            <el-button text :icon="RefreshRight" :disabled="redoStack.length === 0" aria-label="重做" @click="redo"
-              >重做</el-button
-            >
+            <div class="toolbar-group">
+              <span class="toolbar-group-label">编辑</span>
+              <button
+                class="magnet-toggle"
+                :class="{ active: magnetEnabled }"
+                type="button"
+                :aria-pressed="magnetEnabled"
+                :title="magnetEnabled ? '自动吸附已开启，点击关闭' : '自动吸附已关闭，点击开启'"
+                @click="toggleMagnet"
+              >
+                <span class="magnet-dot" />磁吸 {{ magnetEnabled ? '开' : '关' }}
+              </button>
+              <button
+                class="magnet-toggle"
+                :class="{ active: showDimensions }"
+                type="button"
+                :aria-pressed="showDimensions"
+                :title="showDimensions ? '尺寸标注已显示，点击隐藏' : '尺寸标注已隐藏，点击显示'"
+                @click="toggleDimensions"
+              >
+                <span class="magnet-dot" />尺寸 {{ showDimensions ? '开' : '关' }}
+              </button>
+            </div>
+            <div class="toolbar-group">
+              <span class="toolbar-group-label">导入</span>
+              <el-button
+                text
+                :icon="MagicStick"
+                :loading="recognizing"
+                :disabled="activeMode !== '2d'"
+                @click="openImportDialog"
+                >{{ recognizing ? '识别中…' : '识别户型图' }}</el-button
+              >
+            </div>
+            <div class="toolbar-group">
+              <span class="toolbar-group-label">导出</span>
+              <el-dropdown trigger="click" @command="handleExport">
+                <el-button text :icon="Download">
+                  导出<el-icon class="el-icon--right"><ArrowDown /></el-icon>
+                </el-button>
+                <template #dropdown>
+                  <el-dropdown-menu>
+                    <el-dropdown-item command="png">导出 PNG</el-dropdown-item>
+                    <el-dropdown-item command="svg" :disabled="activeMode !== '2d'">导出 SVG（矢量施工图）</el-dropdown-item>
+                    <el-dropdown-item command="pdf" :disabled="activeMode !== '2d'">导出 PDF（打印）</el-dropdown-item>
+                  </el-dropdown-menu>
+                </template>
+              </el-dropdown>
+            </div>
+            <div class="toolbar-group">
+              <span class="toolbar-group-label">历史</span>
+              <el-button text :icon="RefreshLeft" :disabled="undoStack.length === 0" aria-label="撤销" @click="undo"
+                >撤销</el-button
+              >
+              <el-button text :icon="RefreshRight" :disabled="redoStack.length === 0" aria-label="重做" @click="redo"
+                >重做</el-button
+              >
+            </div>
             <input ref="bgInput" class="hidden-file" type="file" accept="image/png,image/jpeg" @change="onBackgroundFile" />
           </div>
         </div>
@@ -1021,6 +1173,7 @@ onBeforeUnmount(() => {
         :assets="visibleAssets"
         @apply="onImportApply"
         @background-only="onImportBackgroundOnly"
+        @recognizing="recognizing = $event"
       />
       <aside class="sidebar right-panel" :class="{ 'properties-expanded': propertiesExpanded }">
         <button
@@ -1033,8 +1186,11 @@ onBeforeUnmount(() => {
         </button>
         <div class="properties-content">
           <div class="panel-heading">空间属性 <small>PROPERTIES</small></div>
-          <div v-if="activeTool === 'wall' && plan && activeMode === '2d'" class="wall-defaults panel">
-            <strong>墙体规格</strong>
+          <div
+            v-if="(activeTool === 'wall' || activeTool === 'room') && plan && activeMode === '2d'"
+            class="wall-defaults panel"
+          >
+            <strong>绘制默认值</strong>
             <label class="property-field">
               <span>默认墙厚</span>
               <el-input-number
@@ -1057,7 +1213,31 @@ onBeforeUnmount(() => {
                 @change="updateWallDefault('height', $event)"
               />
             </label>
-            <small>绘制时使用此规格，绘制后仍可单独调整。单位 cm。</small>
+            <label class="property-field">
+              <span>默认墙面材质</span>
+              <el-select
+                :model-value="plan.documentJson.settings.defaultWallMaterialId"
+                size="small"
+                @change="updateDefaultMaterial('defaultWallMaterialId', $event)"
+              >
+                <el-option v-for="material in WALL_MATERIALS" :key="material.id" :label="material.name" :value="material.id">
+                  <span class="material-option"><i class="material-swatch" :style="{ background: material.color }" />{{ material.name }}</span>
+                </el-option>
+              </el-select>
+            </label>
+            <label class="property-field">
+              <span>默认地面材质</span>
+              <el-select
+                :model-value="plan.documentJson.settings.defaultFloorMaterialId"
+                size="small"
+                @change="updateDefaultMaterial('defaultFloorMaterialId', $event)"
+              >
+                <el-option v-for="material in FLOOR_MATERIALS" :key="material.id" :label="material.name" :value="material.id">
+                  <span class="material-option"><i class="material-swatch" :style="{ background: material.color }" />{{ material.name }}</span>
+                </el-option>
+              </el-select>
+            </label>
+            <small>绘制时使用此规格与材质，绘制后仍可单独调整。单位 cm。</small>
           </div>
           <div class="background-controls">
             <div class="background-head">
@@ -1141,6 +1321,18 @@ onBeforeUnmount(() => {
             </div>
             <template v-if="selectedRoom">
               <small>{{ selectedRoom.name }} · {{ (polygonArea(selectedRoom.polygon) / 10000).toFixed(2) }} m²</small>
+              <label class="property-field">
+                <span>地面材质</span>
+                <el-select
+                  :model-value="selectedRoom.floorMaterialId ?? plan.documentJson.settings.defaultFloorMaterialId"
+                  size="small"
+                  @change="updateSelectedRoom({ floorMaterialId: $event })"
+                >
+                  <el-option v-for="material in FLOOR_MATERIALS" :key="material.id" :label="material.name" :value="material.id">
+                  <span class="material-option"><i class="material-swatch" :style="{ background: material.color }" />{{ material.name }}</span>
+                </el-option>
+                </el-select>
+              </label>
               <el-button plain @click="renameSelectedRoom">重命名房间</el-button>
             </template>
             <template v-else-if="selectedWall">
@@ -1174,6 +1366,18 @@ onBeforeUnmount(() => {
                   controls-position="right"
                   @change="updateSelectedWall({ height: $event ?? undefined })"
                 />
+              </label>
+              <label class="property-field">
+                <span>墙面材质</span>
+                <el-select
+                  :model-value="selectedWall.materialId ?? plan.documentJson.settings.defaultWallMaterialId"
+                  size="small"
+                  @change="updateSelectedWall({ materialId: $event })"
+                >
+                  <el-option v-for="material in WALL_MATERIALS" :key="material.id" :label="material.name" :value="material.id">
+                  <span class="material-option"><i class="material-swatch" :style="{ background: material.color }" />{{ material.name }}</span>
+                </el-option>
+                </el-select>
               </label>
               <label class="property-field">
                 <span>长度</span>
@@ -1322,6 +1526,28 @@ onBeforeUnmount(() => {
                   controls-position="right"
                   @change="updateFurnitureNumber('rotation', $event)"
                 />
+              </label>
+              <label class="property-field">
+                <span>颜色</span>
+                <el-color-picker
+                  :model-value="selectedFurniture.color ?? selectedFurnitureAsset?.color ?? '#9aa69d'"
+                  size="small"
+                  @change="updateFurnitureColor"
+                />
+              </label>
+              <label class="property-field">
+                <span>家具材质</span>
+                <el-select
+                  :model-value="selectedFurniture.materialId ?? ''"
+                  size="small"
+                  clearable
+                  placeholder="默认表面"
+                  @change="updateFurnitureMaterial"
+                >
+                  <el-option v-for="material in FURNITURE_MATERIALS" :key="material.id" :label="material.name" :value="material.id">
+                  <span class="material-option"><i class="material-swatch" :style="{ background: '#b9c0c6' }" />{{ material.name }}</span>
+                </el-option>
+                </el-select>
               </label>
               <el-checkbox
                 :model-value="selectedFurniture.locked"

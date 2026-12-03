@@ -702,6 +702,24 @@ html[data-theme='day'] .theme-toggle .ico-night {
   transition: border-color 0.35s, box-shadow 0.35s, transform 0.45s var(--ease);
 }
 
+/* 夜间模式：卡片底色和页面底几乎同色，提亮一档并补一圈可见边框 */
+:root:not([data-theme='day']) .plan-card {
+  background: #111a28;
+  border-color: rgba(233, 240, 255, 0.18);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.05),
+    0 12px 30px -24px rgba(0, 0, 0, 0.9);
+}
+
+:root:not([data-theme='day']) .plan-card:hover {
+  border-color: var(--accent);
+  box-shadow: 0 24px 50px -34px var(--glow);
+}
+
+:root:not([data-theme='day']) .plan-preview {
+  background: #0b1420;
+}
+
 .plan-card:hover {
   border-color: var(--accent);
   box-shadow: 0 28px 60px -40px var(--glow);
@@ -1160,6 +1178,23 @@ html[data-theme='day'] .theme-toggle .ico-night {
   color: var(--text);
 }
 
+.asset-category-tabs button {
+  background: var(--surface-2);
+  border-color: var(--line);
+  color: var(--muted);
+}
+
+.asset-category-tabs button:hover {
+  border-color: var(--accent);
+  color: var(--text);
+}
+
+.asset-category-tabs button.active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #06110e;
+}
+
 .asset-placeholder:hover {
   border-color: var(--accent);
   background: var(--accent-soft);
@@ -1177,6 +1212,15 @@ html[data-theme='day'] .theme-toggle .ico-night {
 .editor-toolbar {
   background: var(--surface);
   border-bottom: 1px solid var(--line);
+}
+
+.toolbar-group {
+  border-right-color: var(--line);
+}
+
+.toolbar-group-label {
+  color: var(--muted);
+  opacity: 0.75;
 }
 
 .mode-switch {

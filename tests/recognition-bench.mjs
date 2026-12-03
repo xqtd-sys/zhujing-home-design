@@ -65,6 +65,42 @@ function simpleRect() {
   return grayOf(canvas)
 }
 
+/** 把一堵横墙的某一段换成"窗"：挖掉填充，只留两条横贯洞口的细线（真实图纸的画法）。 */
+function hwWindow(canvas, x1, x2, y, thickness = 8) {
+  const top = y - Math.floor(thickness / 2)
+  fillRect(canvas, x1, top, x2, top + thickness, WHITE)
+  fillRect(canvas, x1, top, x2, top + 2, BLACK)
+  fillRect(canvas, x1, top + thickness - 2, x2, top + thickness, BLACK)
+}
+
+/** 简单矩形户型 + 上墙一扇窗。 */
+function singleWindowPlan() {
+  const canvas = createCanvas(400, 300)
+  hw(canvas, 20, 380, 24)
+  hw(canvas, 20, 380, 276)
+  vw(canvas, 20, 280, 24)
+  vw(canvas, 20, 280, 376)
+  hwWindow(canvas, 150, 210, 24)
+  return grayOf(canvas)
+}
+
+/** 上墙一排三扇窗，中间留墙垛。 */
+function windowRowPlan() {
+  const canvas = createCanvas(400, 300)
+  hw(canvas, 20, 380, 24)
+  hw(canvas, 20, 380, 276)
+  vw(canvas, 20, 280, 24)
+  vw(canvas, 20, 280, 376)
+  for (const [left, right] of [
+    [110, 155],
+    [195, 240],
+    [280, 325],
+  ]) {
+    hwWindow(canvas, left, right, 24)
+  }
+  return grayOf(canvas)
+}
+
 /** 中间一道内墙，墙上留 30px 门洞。 */
 function doorGapPlan() {
   const canvas = createCanvas(400, 300)
@@ -209,6 +245,9 @@ const CASES = [
   // 这张图本来就有一堆半截墙，天然会分出很多小格子；只要求墙数不炸、房间数别塌成一间。
   { name: '粗墙脏图', gray: noisyThickPlan, rooms: [4, 12], walls: [8, 12], doors: [0, 8] },
   { name: '拍歪 3 度', gray: () => rotateNearest(simpleRect(), 3), rooms: [1, 2], walls: [4, 6], doors: [0, 1] },
+  // 窗的两条细线在图上围出一个细长条，房间检测会多认一间"夹缝房"（P0-2 的房间 barrier 再收）。
+  { name: '单扇窗', gray: singleWindowPlan, rooms: [1, 2], walls: [3, 4], doors: [1, 1], windows: [1, 1] },
+  { name: '一排三扇窗', gray: windowRowPlan, rooms: [1, 1], walls: [3, 4], doors: [3, 3], windows: [3, 3] },
   { name: '只有家具（负样本）', gray: furnitureOnly, rooms: [0, 0], walls: [0, 2], doors: [0, 0] },
   { name: '只有文字（负样本）', gray: textOnly, rooms: [0, 0], walls: [0, 0], doors: [0, 0] },
 ]
@@ -226,14 +265,20 @@ for (const item of CASES) {
   const walls = result.walls.length
   const rooms = result.rooms.length
   const doors = result.openings.length
-  const ok = inRange(rooms, item.rooms) && inRange(walls, item.walls) && inRange(doors, item.doors)
+  const windows = result.openings.filter((opening) => opening.type === 'window').length
+  const ok =
+    inRange(rooms, item.rooms) &&
+    inRange(walls, item.walls) &&
+    inRange(doors, item.doors) &&
+    (!item.windows || inRange(windows, item.windows))
   if (ok) passed += 1
   rows.push({
     样张: item.name,
     墙: walls,
     房间: rooms,
-    门: doors,
-    期望: `墙${item.walls[0]}-${item.walls[1]} 房${item.rooms[0]}-${item.rooms[1]}`,
+    洞口: doors,
+    窗: windows,
+    期望: item.windows ? `墙${item.walls[0]}-${item.walls[1]} 房${item.rooms[0]}-${item.rooms[1]} 窗${item.windows[0]}-${item.windows[1]}` : `墙${item.walls[0]}-${item.walls[1]} 房${item.rooms[0]}-${item.rooms[1]}`,
     耗时ms: Math.round(elapsed),
     结果: ok ? 'PASS' : 'FAIL',
   })

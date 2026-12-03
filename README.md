@@ -80,6 +80,26 @@ npm run migration:run
 
 如果使用已有 MySQL，请先创建 `home_design` 数据库和具有该数据库权限的用户，然后修改根目录 `.env` 中的 `DB_HOST`、`DB_PORT`、`DB_USERNAME` 和 `DB_PASSWORD`。
 
+## AI 户型图识别（可选）
+
+服务端默认关闭（`AI_PLAN_RECOGNITION_ENABLED=false`）。关闭时导入弹窗只走本机浏览器识别，图片不会上传；开启后仍需在仓库根目录 `.env` 配置供应商，未配置时 `GET /api/v1/recognition/floorplan/availability` 返回 `{ available: false, reason: "not_configured" }`。
+
+当前接入智谱 BigModel 的 OpenAI 兼容视觉接口：
+
+```dotenv
+AI_PLAN_RECOGNITION_ENABLED=true
+AI_RECOGNITION_API_KEY=你的密钥
+# 可选；默认使用免费模型 glm-4.1v-thinking-flash
+AI_RECOGNITION_MODEL=glm-4.1v-thinking-flash
+# 可选；默认 https://open.bigmodel.cn/api/paas/v4
+AI_RECOGNITION_BASE_URL=https://open.bigmodel.cn/api/paas/v4
+```
+
+- 只有用户在导入弹窗主动选择“AI 辅助”并确认后，前端才会上传浏览器生成的采样图（最长边 1400px，解码后不超过 2MB）；原图不上传，服务端也不保存图片。
+- 默认模型在智谱官方定价页标注为免费（以供应商当期规则为准，核对日期 2026-11-11）；如果将 `AI_RECOGNITION_MODEL` 改为付费模型，费用由供应商账户承担。
+- 密钥只读取服务端环境变量，不会下发浏览器；服务端日志不记录图片 base64、模型响应正文或密钥。
+- 接口：`GET /api/v1/recognition/floorplan/availability`（JWT）与 `POST /api/v1/recognition/floorplan`（JWT，请求体 `{ imageDataUrl }`，单用户 5 次/分钟，请求体上限 3MB）。
+
 ## 首个业务闭环
 
 启动数据库并执行 migration 后：

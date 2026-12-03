@@ -11,6 +11,13 @@ const EnvironmentSchema = z.object({
   DB_DATABASE: z.string().min(1),
   JWT_SECRET: z.string().min(32, 'JWT_SECRET 至少需要 32 个字符'),
   JWT_EXPIRES_IN: z.string().min(2).default('12h'),
+  AI_PLAN_RECOGNITION_ENABLED: z
+    .enum(['true', 'false'])
+    .default('false')
+    .transform((value) => value === 'true'),
+  AI_RECOGNITION_API_KEY: z.string().optional(),
+  AI_RECOGNITION_MODEL: z.string().min(1).default('glm-4.1v-thinking-flash'),
+  AI_RECOGNITION_BASE_URL: z.string().url().default('https://open.bigmodel.cn/api/paas/v4'),
 })
 
 export function validateEnvironment(input: Record<string, unknown>) {

@@ -5,6 +5,13 @@ import router from '../router'
 
 type ApiError = AxiosError<{ message?: string }>
 
+declare module 'axios' {
+  export interface AxiosRequestConfig {
+    /** 调用方自行展示错误时置 true，避免全局拦截器重复弹 toast。 */
+    silent?: boolean
+  }
+}
+
 export const apiClient = axios.create({ baseURL: '/api/v1', timeout: 15_000 })
 
 apiClient.interceptors.request.use((config) => {
@@ -33,7 +40,7 @@ apiClient.interceptors.response.use(
       sessionStorage.removeItem('currentUser')
       if (router.currentRoute.value.name !== 'login') await router.push({ name: 'login' })
     }
-    ElMessage.error(describeError(error))
+    if (!error.config?.silent) ElMessage.error(describeError(error))
     return Promise.reject(error)
   },
 )

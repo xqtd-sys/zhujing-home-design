@@ -11,6 +11,7 @@ import { CreateFurnitureCatalog1790222000000 } from './migrations/1790222000000-
 import { AddPlanDiscovery1790222100000 } from './migrations/1790222100000-AddPlanDiscovery'
 import { AddUserRoles1790222200000 } from './migrations/1790222200000-AddUserRoles'
 import { AddPlanLikes1790222300000 } from './migrations/1790222300000-AddPlanLikes'
+import { ExpandFurnitureCatalog1790222400000 } from './migrations/1790222400000-ExpandFurnitureCatalog'
 
 config({ path: resolve(__dirname, '../../../../.env') })
 
@@ -28,6 +29,7 @@ export default new DataSource({
     AddPlanDiscovery1790222100000,
     AddUserRoles1790222200000,
     AddPlanLikes1790222300000,
+    ExpandFurnitureCatalog1790222400000,
   ],
   synchronize: false,
 })

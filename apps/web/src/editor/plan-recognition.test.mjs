@@ -249,12 +249,87 @@ test('内墙缺口被识别成门，且落在正确的墙上', () => {
   assert.ok(parsed.success, parsed.success ? '' : JSON.stringify(parsed.error.issues.slice(0, 5), null, 2))
 })
 
+/**
+ * 画一张 400x300 的封闭户型，并把上墙的若干段实心填充换成"窗"：
+ * 窗 = 洞口里没有填充，只有沿墙方向横贯洞口的细线（真实图纸就是这个画法）。
+ * bay=true 时额外画一圈外凸的窗框线（飘窗）。
+ */
+function drawWindowPlan({ spans = [[150, 210]], bay = false } = {}) {
+  const thickness = 8
+  const canvas = createCanvas(400, 300)
+  fillRect(canvas, 20, 20, 380, 20 + thickness)
+  fillRect(canvas, 20, 280 - thickness, 380, 280)
+  fillRect(canvas, 20, 20, 20 + thickness, 280)
+  fillRect(canvas, 380 - thickness, 20, 380, 280)
+  for (const [left, right] of spans) {
+    fillRect(canvas, left, 20, right, 20 + thickness, WHITE) // 挖掉墙填充
+    fillRect(canvas, left, 20, right, 22) // 外墙面线
+    fillRect(canvas, left, 20 + thickness - 2, right, 20 + thickness) // 内墙面线
+    if (bay) {
+      const outTop = 20 - 6
+      fillRect(canvas, left, outTop, right, outTop + 2) // 外凸框线
+      fillRect(canvas, left, outTop, left + 2, 22)
+      fillRect(canvas, right - 2, outTop, right, 22)
+    }
+  }
+  return canvas
+}
+
+function windowsOf(result) {
+  return result.openings.filter((opening) => opening.type === 'window')
+}
+
 test('识别出的所有 id 都是 UUID 且互不重复', () => {
   const result = recognizeFloorplan(grayOf(drawPlan({ withDoorGap: true })), { targetWidthCm: 1200 })
   const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
   const ids = [...result.walls, ...result.rooms, ...result.openings].map((item) => item.id)
   for (const id of ids) assert.match(id, uuid)
   assert.equal(new Set(ids).size, ids.length)
+})
+
+test('墙上那道"没有填充、只有细线"的洞口被识别成窗', () => {
+  const result = recognizeFloorplan(grayOf(drawWindowPlan()), { targetWidthCm: 1200 })
+  const windows = windowsOf(result)
+  assert.equal(windows.length, 1, `实际窗数 ${windows.length}，全部洞口 ${JSON.stringify(result.openings)}`)
+  const window = windows[0]
+  assert.equal(window.sillHeight >= 0, true)
+  assert.ok(window.width >= 40 && window.width <= 300, `窗宽 ${window.width} 越界`)
+  const host = result.walls.find((wall) => wall.id === window.wallId)
+  assert.ok(host, '窗引用的墙不存在')
+  const hostLength = Math.hypot(host.end.x - host.start.x, host.end.y - host.start.y)
+  assert.ok(window.offset >= 0 && window.offset + window.width <= hostLength + 1e-6, '窗超出了它所在的墙')
+  assert.ok(window.sillHeight + window.height <= host.height, '窗底 + 窗高超过了墙高')
+  const parsed = PlanDocumentSchema.safeParse({
+    ...structuredClone(EMPTY_PLAN_DOCUMENT),
+    walls: result.walls,
+    rooms: result.rooms,
+    openings: result.openings,
+  })
+  assert.ok(parsed.success, parsed.success ? '' : JSON.stringify(parsed.error.issues.slice(0, 5), null, 2))
+})
+
+test('飘窗外凸的画法也能识别成窗（洞口里有窗台细线）', () => {
+  const result = recognizeFloorplan(grayOf(drawWindowPlan({ spans: [[150, 210]], bay: true })), {
+    targetWidthCm: 1200,
+  })
+  const windows = windowsOf(result)
+  assert.ok(windows.length >= 1, `实际窗数 ${windows.length}，全部洞口 ${JSON.stringify(result.openings)}`)
+  for (const window of windows) {
+    assert.ok(window.width >= 40 && window.width <= 300, `窗宽 ${window.width} 越界`)
+  }
+})
+
+test('一排多窗逐个识别，且不会被当成门', () => {
+  const spans = [
+    [110, 155],
+    [195, 240],
+    [280, 325],
+  ]
+  const result = recognizeFloorplan(grayOf(drawWindowPlan({ spans })), { targetWidthCm: 1200 })
+  const windows = windowsOf(result)
+  assert.equal(windows.length, spans.length, `实际窗数 ${windows.length}，全部洞口 ${JSON.stringify(result.openings)}`)
+  assert.equal(result.openings.length, windows.length, '这把窗和门搞混了')
+  for (const window of windows) assert.ok(window.width >= 40 && window.width <= 300, `窗宽 ${window.width} 越界`)
 })
 
 test('空白图片返回空结果并给出提示，不抛异常', () => {

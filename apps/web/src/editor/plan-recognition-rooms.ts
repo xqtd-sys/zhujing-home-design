@@ -211,6 +211,60 @@ export function watershedSeeds(
     }
     if (bestLabel) labels[index] = bestLabel
   }
+
+  // 上面一趟"从高到低"只能标记到"比种子更低、且邻居先被标记"的像素；
+  // 大片平坦区域（尤其距离场被截断的外围空白）里相邻像素同高，谁都等不到邻居先标记，
+  // 会留下大片未标记的洞。这里补一趟 BFS：从已标记像素向外逐层扩散，把洞填满。
+  // BFS 不会穿过墙（墙的距离为 0，天然不进队列），所以两间房只会在门洞处相遇。
+  let queue = new Int32Array(0)
+  let queueLength = 0
+  const push = (index: number): void => {
+    if (queueLength === queue.length) {
+      const grown = new Int32Array(Math.max(1024, queue.length * 2))
+      grown.set(queue)
+      queue = grown
+    }
+    queue[queueLength] = index
+    queueLength += 1
+  }
+  for (let index = 0; index < labels.length; index += 1) if (labels[index]) push(index)
+  let head = 0
+  while (head < queueLength) {
+    const index = queue[head]
+    head += 1
+    const label = labels[index]
+    if (!label) continue
+    const x = index % width
+    const y = (index - x) / width
+    if (x > 0) {
+      const next = index - 1
+      if (!labels[next] && distance[next] > 0) {
+        labels[next] = label
+        push(next)
+      }
+    }
+    if (x < width - 1) {
+      const next = index + 1
+      if (!labels[next] && distance[next] > 0) {
+        labels[next] = label
+        push(next)
+      }
+    }
+    if (y > 0) {
+      const next = index - width
+      if (!labels[next] && distance[next] > 0) {
+        labels[next] = label
+        push(next)
+      }
+    }
+    if (y < height - 1) {
+      const next = index + width
+      if (!labels[next] && distance[next] > 0) {
+        labels[next] = label
+        push(next)
+      }
+    }
+  }
   return labels
 }
 

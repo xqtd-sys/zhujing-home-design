@@ -1,18 +1,21 @@
 import 'reflect-metadata'
 import { ValidationPipe } from '@nestjs/common'
 import { NestFactory } from '@nestjs/core'
+import type { NestExpressApplication } from '@nestjs/platform-express'
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger'
 import { AppModule } from './app.module'
 import { ApiExceptionFilter } from './common/api-exception.filter'
 import { ApiResponseInterceptor } from './common/api-response.interceptor'
+import { configureBodyParsing } from './common/http-body'
 import { requestIdMiddleware } from './common/request-id.middleware'
 
 async function bootstrap() {
-  const app = await NestFactory.create(AppModule)
+  const app = await NestFactory.create<NestExpressApplication>(AppModule, { bodyParser: false })
 
   app.setGlobalPrefix('api/v1')
   app.enableCors({ origin: process.env.WEB_ORIGIN ?? 'http://localhost:5173' })
   app.use(requestIdMiddleware)
+  configureBodyParsing(app)
   app.useGlobalPipes(new ValidationPipe({ whitelist: true, forbidNonWhitelisted: true, transform: true }))
   app.useGlobalFilters(new ApiExceptionFilter())
   app.useGlobalInterceptors(new ApiResponseInterceptor())

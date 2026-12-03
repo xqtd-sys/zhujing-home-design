@@ -10,6 +10,7 @@ import { AuthModule } from './auth/auth.module'
 import { validateEnvironment } from './common/env.validation'
 import { HealthController } from './health.controller'
 import { PlansModule } from './plans/plans.module'
+import { RecognitionModule } from './recognition/recognition.module'
 import { UsersModule } from './users/users.module'
 
 @Module({
@@ -43,6 +44,7 @@ import { UsersModule } from './users/users.module'
     UsersModule,
     AssetsModule,
     PlansModule,
+    RecognitionModule,
   ],
   controllers: [HealthController],
   providers: [{ provide: APP_GUARD, useClass: ThrottlerGuard }],

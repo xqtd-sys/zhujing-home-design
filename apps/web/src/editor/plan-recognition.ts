@@ -14,18 +14,27 @@
  * - 尺寸比例必须由调用方给出（图纸总宽），因为图片本身没有物理单位。
  */
 import type { Point2D } from '@home-design/plan-schema'
-import { countInk, openMask } from './plan-recognition-morph.ts'
+import { countInk, openMask, removeSmallComponents } from './plan-recognition-morph.ts'
 import { bandsToSegments, extractBands } from './plan-recognition-lines.ts'
 import type { Band, RawSegment } from './plan-recognition-lines.ts'
-import { buildIntegral, segmentConfidence, selectWalls } from './plan-recognition-candidates.ts'
+import { buildIntegral, segmentConfidence, selectWalls, sumRect } from './plan-recognition-candidates.ts'
 import type { Candidate } from './plan-recognition-candidates.ts'
 import { closeOpenJunctions, clusterJunctions, splitTJunctions } from './plan-recognition-junctions.ts'
 import { distanceTransform, mergeAdjacentRooms, multiScaleSeeds, watershedSeeds } from './plan-recognition-rooms.ts'
 import { chooseWorkingMaskV2, enhanceContrast, estimateSkewAngle, rotateGray } from './plan-recognition-preprocess.ts'
+import { recognizeRoomNames } from './plan-recognition-text.ts'
 
 // 底层掩膜操作和线带提取分别拆到了 plan-recognition-morph.ts / plan-recognition-lines.ts，
 // 这里重新导出，保持对外 API 不变（测试和其它模块仍从本文件 import）。
-export { closeMask, countInk, dilateMask, downsampleGray, erodeMask, openMask, removeSmallComponents } from './plan-recognition-morph.ts'
+export {
+  closeMask,
+  countInk,
+  dilateMask,
+  downsampleGray,
+  erodeMask,
+  openMask,
+  removeSmallComponents,
+} from './plan-recognition-morph.ts'
 export { bandsToSegments, extractBands, findRuns } from './plan-recognition-lines.ts'
 export type { Band, RawSegment } from './plan-recognition-lines.ts'
 
@@ -74,8 +83,10 @@ export type RecognizeOptions = {
   joinWalls?: boolean
   /** T 型拆分（把穿过 T 接的墙在交点处打断），默认 false（会改变墙段数量）。 */
   splitJunctions?: boolean
-  /** 房间分割模式：'watershed' 距离场分水岭（新，默认）；'flood' 旧泛洪。 */
-  roomSegmentation?: 'watershed' | 'flood'
+  /** 房间分割模式：'outline' 户型外壳 + 墙中心切分（默认）；'watershed' 距离场分水岭；'flood' 旧泛洪。 */
+  roomSegmentation?: 'outline' | 'watershed' | 'flood'
+  /** 是否识别图纸上的房间名（主卧/厨房/卫生间…），默认 true。 */
+  detectRoomLabels?: boolean
 }
 
 /** 家具素材的最小信息，用来把识别出的家具框映射到素材。 */
@@ -103,10 +114,10 @@ export type RecognizedFurniture = {
 
 /** 内置家具素材，UUID 与 `CreateFurnitureCatalog` 迁移里的种子数据一致。 */
 const DEFAULT_FURNITURE_ASSETS: RecognizeAsset[] = [
-  { id: 'a1111111-1111-4111-8111-111111111111', name: '沙发', baseWidth: 200, baseDepth: 90, baseHeight: 85 },
-  { id: 'a2222222-2222-4222-8222-222222222222', name: '床', baseWidth: 180, baseDepth: 200, baseHeight: 55 },
+  { id: 'a1111111-1111-4111-8111-111111111111', name: '三人沙发', baseWidth: 200, baseDepth: 90, baseHeight: 85 },
+  { id: 'a2222222-2222-4222-8222-222222222222', name: '双人床', baseWidth: 180, baseDepth: 200, baseHeight: 55 },
   { id: 'a3333333-3333-4333-8333-333333333333', name: '餐桌', baseWidth: 140, baseDepth: 80, baseHeight: 75 },
-  { id: 'a4444444-4444-4444-8444-444444444444', name: '柜子', baseWidth: 120, baseDepth: 45, baseHeight: 200 },
+  { id: 'a4444444-4444-4444-8444-444444444444', name: '衣柜', baseWidth: 200, baseDepth: 60, baseHeight: 220 },
 ]
 
 export type RecognizedWall = { id: string; start: Point2D; end: Point2D; thickness: number; height: number }
@@ -114,7 +125,7 @@ export type RecognizedRoom = { id: string; name: string; polygon: Point2D[] }
 export type RecognizedOpening = {
   id: string
   wallId: string
-  type: 'door'
+  type: 'door' | 'window'
   offset: number
   width: number
   height: number
@@ -151,6 +162,17 @@ const MAX_WALL_THICKNESS_CM = 50
 const DEFAULT_WALL_HEIGHT_CM = 280
 const MIN_DOOR_CM = 45
 const MAX_DOOR_CM = 260
+/** 窗：窄于 40cm 的"变窄"多半是门垛/家具压线，直接丢弃（方案 §4.1.3 坑 3）。 */
+const MIN_WINDOW_CM = 40
+const MAX_WINDOW_CM = 300
+/** 窗的默认尺寸：窗台 90cm、窗高 150cm；宽度 ≥ 180cm 按落地窗处理（窗台 0）。 */
+const WINDOW_SILL_CM = 90
+const WINDOW_HEIGHT_CM = 150
+const FLOOR_WINDOW_WIDTH_CM = 180
+const FLOOR_WINDOW_HEIGHT_CM = 240
+const FLOOR_WINDOW_SILL_CM = 0
+/** 一段"墙带变窄"里至少要有这么多墨迹像素，才可能是窗线；纯门洞是 0。 */
+const MIN_WINDOW_INK_PX = 1.5
 const MAX_POLYGON_POINTS = 100
 const MAX_COORD_CM = 10000
 
@@ -324,9 +346,7 @@ export function estimateDoubleLineDistance(segments: RawSegment[], minSide: numb
   const gaps: number[] = []
   const maxGap = Math.max(6, Math.round(minSide * 0.12))
   for (const orientation of ['h', 'v'] as const) {
-    const list = segments
-      .filter((segment) => segment.orientation === orientation)
-      .sort((a, b) => a.cross - b.cross)
+    const list = segments.filter((segment) => segment.orientation === orientation).sort((a, b) => a.cross - b.cross)
     for (let i = 0; i < list.length; i += 1) {
       let checked = 0
       for (let j = i + 1; j < list.length; j += 1) {
@@ -427,7 +447,14 @@ export function pruneIsolatedShorts(segments: RawSegment[], minLong: number, tol
 /* ------------------------------------------------------------------ 门与墙 */
 
 type CmSegment = { orientation: 'h' | 'v'; from: number; to: number; cross: number; thickness: number }
-type DoorCandidate = { orientation: 'h' | 'v'; cross: number; from: number; to: number }
+type DoorCandidate = {
+  orientation: 'h' | 'v'
+  cross: number
+  from: number
+  to: number
+  /** 缺口两侧那堵墙的厚度：判窗时用来量横截面。 */
+  thickness: number
+}
 
 /**
  * 把同一直线上、中间留了一段 45–260cm 缺口的墙合并成一堵墙，
@@ -459,6 +486,7 @@ export function extractDoors(
           cross: current.cross,
           from: current.to,
           to: next.from,
+          thickness: Math.max(current.thickness, next.thickness),
         })
         current.to = next.to
         current.thickness = Math.max(current.thickness, next.thickness)
@@ -469,6 +497,275 @@ export function extractDoors(
     }
   }
   return { walls, doors }
+}
+
+/* ------------------------------------------------------------------ 门与窗 */
+
+/** 门窗候选（cm 坐标）：长度方向 from → to，厚度方向 cross。 */
+type OpeningCandidate = {
+  orientation: 'h' | 'v'
+  cross: number
+  from: number
+  to: number
+  kind: 'door' | 'window'
+  confidence: number
+}
+
+/** 矩形内的墨迹像素数（越界自动裁剪）。 */
+function countInkRect(integral: Int32Array, mask: InkMask, x0: number, y0: number, x1: number, y1: number): number {
+  const left = Math.max(0, Math.min(mask.width, Math.round(x0)))
+  const top = Math.max(0, Math.min(mask.height, Math.round(y0)))
+  const right = Math.max(left, Math.min(mask.width, Math.round(x1)))
+  const bottom = Math.max(top, Math.min(mask.height, Math.round(y1)))
+  if (right <= left || bottom <= top) return 0
+  return sumRect(integral, mask.width + 1, left, top, right, bottom)
+}
+
+/** 沿墙逐像素的横截面特征。 */
+type ColumnProfile = {
+  /** 带内墨迹像素数 */
+  ink: number
+  /** 带内最长的一段连续墨迹：实心墙 ≈ 墙厚，窗 ≈ 2～3（几根细线） */
+  longest: number
+}
+
+/** 沿墙逐像素测量横截面特征（返回的 profiles[0] 对应 fromCm 那一端）。 */
+function measureProfile(
+  orientation: 'h' | 'v',
+  crossCm: number,
+  fromCm: number,
+  toCm: number,
+  thicknessCm: number,
+  mask: InkMask,
+  integral: Int32Array,
+  scale: number,
+  left: number,
+  top: number,
+): { profiles: ColumnProfile[]; thickPx: number } {
+  const horizontal = orientation === 'h'
+  const alongOffset = horizontal ? left : top
+  const crossOffset = horizontal ? top : left
+  const start = Math.round((fromCm - MARGIN_CM) / scale + alongOffset)
+  const end = Math.round((toCm - MARGIN_CM) / scale + alongOffset)
+  const crossPx = Math.round((crossCm - MARGIN_CM) / scale + crossOffset)
+  const thickPx = Math.max(2, Math.round(thicknessCm / scale))
+  const halfBand = Math.max(2, Math.round(thickPx / 2) + 2)
+  const length = end - start
+  if (length <= 0) return { profiles: [], thickPx }
+  const inkAt = (along: number, from: number, to: number): number =>
+    horizontal
+      ? countInkRect(integral, mask, along, from, along + 1, to)
+      : countInkRect(integral, mask, from, along, to, along + 1)
+  // 先把带子"对中"再量：识别出的墙 cross 有时和真实墨迹中心差半个墙厚，
+  // 不校正的话整面实心墙都会显得"变窄"，被误判成窗。
+  const searchHalf = halfBand * 2
+  const step = Math.max(1, Math.round(length / 64))
+  let weight = 0
+  let moment = 0
+  for (let along = start; along < end; along += step) {
+    for (let at = crossPx - searchHalf; at < crossPx + searchHalf; at += 1) {
+      const ink = inkAt(along, at, at + 1)
+      weight += ink
+      moment += ink * (at + 0.5)
+    }
+  }
+  const center = weight > 0 ? Math.round(clamp(moment / weight, crossPx - searchHalf, crossPx + searchHalf)) : crossPx
+  const bandFrom = center - halfBand
+  const bandTo = center + halfBand
+  const profiles: ColumnProfile[] = []
+  for (let along = start; along < end; along += 1) {
+    let ink = 0
+    let longest = 0
+    let run = 0
+    for (let at = bandFrom; at < bandTo; at += 1) {
+      const value = inkAt(along, at, at + 1)
+      ink += value
+      run = value > 0 ? run + value : 0
+      if (run > longest) longest = run
+    }
+    profiles.push({ ink, longest })
+  }
+  return { profiles, thickPx }
+}
+
+/** 一段区间的中段 60% 的平均横截面特征（两端让开门垛和 45° 门扇线）。 */
+function averageProfile(profiles: ColumnProfile[], from: number, to: number): ColumnProfile {
+  const length = to - from
+  if (length <= 0) return { ink: 0, longest: 0 }
+  const midFrom = from + Math.floor(length * 0.2)
+  const midTo = Math.max(midFrom + 1, to - Math.floor(length * 0.2))
+  let ink = 0
+  let longest = 0
+  for (let index = midFrom; index < midTo; index += 1) {
+    ink += profiles[index].ink
+    longest += profiles[index].longest
+  }
+  const count = midTo - midFrom
+  return { ink: ink / count, longest: longest / count }
+}
+
+/**
+ * 窗还是门：窗是"几根细线横穿洞口"，门洞基本什么都没有（45° 弧线只斜穿一小段）。
+ * 两个条件一起看：中段有墨迹（≥1.5px），且没有任何一段连续墨迹达到墙厚的一半。
+ * 只看总墨迹量分不开——门扇弧线也能贡献 1～2px；只看"两侧有没有线"也不行——
+ * 栏杆那种把两三根线画在一侧的画法会被误杀（实测阳台窗就是这样）。
+ */
+function looksLikeWindow(stats: ColumnProfile, thickPx: number): boolean {
+  if (stats.ink < MIN_WINDOW_INK_PX) return false
+  return stats.longest < Math.max(4, thickPx * 0.5)
+}
+
+/**
+ * 在一堵墙上找"墙带局部变窄"的位置，判定是不是窗。
+ *
+ * 为什么不能只靠"缺口"：窗的两条外轮廓线沿墙连续，`extractBands` 会把洞口连同窗线
+ * 并成一条完整的墙带（方案 §4.1.3 的坑 2），有些窗根本形不成缺口。所以在
+ * `binarize()` 的**原始 mask** 上再沿墙做一次横截面测量：
+ *   实心墙 ≈ 墙厚（6～24px）连续墨迹；窗 ≈ 2～4px 的几根细线；门洞 ≈ 0。
+ * 整堵墙都是细线（双线画法）时窗与墙无法区分，直接跳过，交给缺口判据。
+ */
+export function detectWallOpenings(
+  wall: CmSegment,
+  mask: InkMask,
+  integral: Int32Array,
+  scale: number,
+  left: number,
+  top: number,
+): OpeningCandidate[] {
+  const { profiles, thickPx } = measureProfile(
+    wall.orientation,
+    wall.cross,
+    wall.from,
+    wall.to,
+    wall.thickness,
+    mask,
+    integral,
+    scale,
+    left,
+    top,
+  )
+  const length = profiles.length
+  if (length < 8) return []
+  const counts = profiles.map((profile) => profile.ink)
+  // 平滑一下，避免单像素噪声把一段窗切成好几段。
+  const smooth: number[] = []
+  for (let index = 0; index < length; index += 1) {
+    let sum = 0
+    let weight = 0
+    for (let offset = -2; offset <= 2; offset += 1) {
+      const at = index + offset
+      if (at < 0 || at >= length) continue
+      sum += counts[at]
+      weight += 1
+    }
+    smooth.push(sum / weight)
+  }
+  const sorted = [...smooth].sort((a, b) => a - b)
+  const baseline = sorted[Math.floor(sorted.length * 0.75)] ?? 0
+  // 只有"墨迹基本填满墙带"的墙才做窗分析。
+  if (baseline < Math.max(2, thickPx * 0.5)) return []
+  const cut = baseline * 0.6
+  const minRunPx = Math.max(4, MIN_WINDOW_CM / scale)
+  const openings: OpeningCandidate[] = []
+  let runStart = -1
+  for (let index = 0; index <= length; index += 1) {
+    const dip = index < length && smooth[index] < cut
+    if (dip) {
+      if (runStart < 0) runStart = index
+      continue
+    }
+    if (runStart < 0) continue
+    const from = runStart
+    const to = index
+    runStart = -1
+    const runLength = to - from
+    const stats = averageProfile(profiles, from, to)
+    if (runLength < minRunPx || runLength * scale > MAX_WINDOW_CM) continue
+    // 贴墙端头的"变窄"多半是墙角/端点吸附造成的，不当窗。
+    if (from < 2 || to > length - 2) continue
+    if (!looksLikeWindow(stats, thickPx)) continue
+    const ratio = baseline > 0 ? stats.ink / baseline : 1
+    openings.push({
+      orientation: wall.orientation,
+      cross: wall.cross,
+      from: wall.from + from * scale,
+      to: wall.from + to * scale,
+      kind: 'window',
+      confidence: Math.round(clamp(1 - ratio, 0, 1) * 100) / 100,
+    })
+  }
+  return openings
+}
+
+/**
+ * 门窗统一入口：先用 `extractDoors` 把带缺口的墙合并好（沿用原行为，缺口仍旧是
+ * "候选洞口"），再用原始 mask 把每个候选分成门或窗；最后在合并后的墙上补找
+ * "被并进墙带的窗"。
+ *
+ * `mask` 必须是 `binarize()` 的原始掩膜，不能用 `workingMask`：
+ * 开运算会腐蚀掉 1～2px 的窗线，覆盖率会从 ~0.6 掉到接近 0（方案 §4.1.3 坑 1）。
+ */
+export function extractOpenings(
+  segments: CmSegment[],
+  mask: InkMask,
+  integral: Int32Array,
+  scale: number,
+  left: number,
+  top: number,
+): { walls: CmSegment[]; openings: OpeningCandidate[] } {
+  const { walls, doors } = extractDoors(segments)
+  const openings: OpeningCandidate[] = doors.map((door) => {
+    // 缺口里没有实心墙，只拿缺口这一段测"对中"会漂：一定要拿它所在的整堵墙
+    // （合并后的墙）来对中，再切出缺口那一段的平均值，和 detectWallOpenings 同一套量法。
+    const host = walls.find(
+      (wall) =>
+        wall.orientation === door.orientation &&
+        Math.abs(wall.cross - door.cross) <= Math.max(6, wall.thickness) &&
+        wall.from <= door.from + 1 &&
+        wall.to >= door.to - 1,
+    )
+    const from = host ? host.from : door.from - door.thickness
+    const to = host ? host.to : door.to + door.thickness
+    const { profiles, thickPx } = measureProfile(
+      door.orientation,
+      door.cross,
+      from,
+      to,
+      door.thickness,
+      mask,
+      integral,
+      scale,
+      left,
+      top,
+    )
+    const start = host ? Math.round((door.from - from) / scale) : 0
+    const end = host ? Math.round((door.to - from) / scale) : profiles.length
+    const stats = averageProfile(profiles, clamp(start, 0, profiles.length), clamp(end, 0, profiles.length))
+    const window = looksLikeWindow(stats, thickPx)
+    return {
+      orientation: door.orientation,
+      cross: door.cross,
+      from: door.from,
+      to: door.to,
+      kind: window ? 'window' : 'door',
+      // 缺口里的墨迹越"少而散"，越像窗。
+      confidence: window ? Math.round(clamp(1 - stats.ink / Math.max(1, thickPx), 0, 1) * 100) / 100 : 1,
+    }
+  })
+  for (const wall of walls) {
+    for (const candidate of detectWallOpenings(wall, mask, integral, scale, left, top)) {
+      // 门洞口边上也常有一段"变窄"（门垛/门扇），和已经判出来的洞口重叠就丢掉。
+      const overlaps = openings.some(
+        (opening) =>
+          opening.orientation === candidate.orientation &&
+          Math.abs(opening.cross - candidate.cross) <= Math.max(2, wall.thickness) &&
+          Math.min(opening.to, candidate.to) - Math.max(opening.from, candidate.from) > 0,
+      )
+      if (overlaps) continue
+      openings.push(candidate)
+    }
+  }
+  return { walls, openings }
 }
 
 /* ------------------------------------------------------------------ 房间 */
@@ -485,7 +782,10 @@ const OUTSIDE_LABEL = -2
  * 对空白区域做连通域标记（4 连通），得到房间候选。
  * 触碰图幅边界的区域视为"房子外面"，标成 -1 直接丢弃。
  */
-export function findRegions(mask: InkMask, box: { left: number; right: number; top: number; bottom: number }): {
+export function findRegions(
+  mask: InkMask,
+  box: { left: number; right: number; top: number; bottom: number },
+): {
   labels: Int32Array
   regions: Region[]
 } {
@@ -628,8 +928,7 @@ export function simplifyPolygon(points: Point2D[]): Point2D[] {
     const previous = points[(index - 1 + points.length) % points.length]
     const current = points[index]
     const next = points[(index + 1) % points.length]
-    const cross =
-      (current.x - previous.x) * (next.y - current.y) - (current.y - previous.y) * (next.x - current.x)
+    const cross = (current.x - previous.x) * (next.y - current.y) - (current.y - previous.y) * (next.x - current.x)
     if (Math.abs(cross) > 1e-9) result.push(current)
   }
   return result.length >= 3 ? result : points
@@ -677,8 +976,7 @@ export function signedArea(points: Point2D[]): number {
 /** 检测自交，避免生成 schema 不接受的房间多边形。 */
 export function isSelfIntersecting(points: Point2D[]): boolean {
   const count = points.length
-  const cross = (a: Point2D, b: Point2D, c: Point2D): number =>
-    (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+  const cross = (a: Point2D, b: Point2D, c: Point2D): number => (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
   for (let i = 0; i < count; i += 1) {
     const a1 = points[i]
     const a2 = points[(i + 1) % count]
@@ -691,7 +989,7 @@ export function isSelfIntersecting(points: Point2D[]): boolean {
       const d2 = cross(a1, a2, b2)
       const d3 = cross(b1, b2, a1)
       const d4 = cross(b1, b2, a2)
-      if (((d1 > 0) !== (d2 > 0)) && ((d3 > 0) !== (d4 > 0))) return true
+      if (d1 > 0 !== d2 > 0 && d3 > 0 !== d4 > 0) return true
     }
   }
   return false
@@ -806,7 +1104,7 @@ function pointInPolygon(point: Point2D, polygon: Point2D[]): boolean {
 }
 
 /** 用长边/短边和素材基准尺寸的接近程度挑一个最合适的素材。 */
-function pickFurnitureAsset(widthCm: number, depthCm: number, assets: RecognizeAsset[]): RecognizeAsset {
+export function pickFurnitureAsset(widthCm: number, depthCm: number, assets: RecognizeAsset[]): RecognizeAsset {
   const longSide = Math.max(widthCm, depthCm)
   const shortSide = Math.min(widthCm, depthCm)
   let best = assets[0]
@@ -964,6 +1262,41 @@ function chooseWorkingMask(mask: InkMask, minSide: number): InkMask {
 }
 
 /**
+ * 一维 k-means：把墙厚聚成 2～3 档（真实图纸常见 240mm 承重墙 + 120mm 隔墙）。
+ * 返回按升序排列的聚类中心；样本不足或聚类结果太接近时返回空数组，调用方退回"单一中位数"。
+ */
+function clusterThicknessBands(values: number[], k: number, iterations = 8): number[] {
+  if (values.length < k * 5 || k < 2) return []
+  const sorted = [...values].sort((a, b) => a - b)
+  let centers = Array.from(
+    { length: k },
+    (_, index) => sorted[Math.min(sorted.length - 1, Math.floor(((index + 0.5) / k) * sorted.length))],
+  )
+  for (let iteration = 0; iteration < iterations; iteration += 1) {
+    const sums = new Array<number>(k).fill(0)
+    const counts = new Array<number>(k).fill(0)
+    for (const value of values) {
+      let nearest = 0
+      let nearestDistance = Number.POSITIVE_INFINITY
+      for (let index = 0; index < k; index += 1) {
+        const distance = Math.abs(value - centers[index])
+        if (distance < nearestDistance) {
+          nearestDistance = distance
+          nearest = index
+        }
+      }
+      sums[nearest] += value
+      counts[nearest] += 1
+    }
+    centers = centers.map((center, index) => (counts[index] > 0 ? sums[index] / counts[index] : center))
+  }
+  const result = [...new Set(centers.map((center) => Math.round(center * 10) / 10))].sort((a, b) => a - b)
+  // 两档至少要差 25%，否则就是同一档被劈成两半（细线图常见），不值得分档。
+  if (result.length < 2 || result[result.length - 1] < result[0] * 1.25) return []
+  return result
+}
+
+/**
  * 识别一张顶视户型图，产出可直接写进 PlanDocument 的墙/房间/门。
  *
  * 坐标为 cm，原点在图幅左上角（会额外留 MARGIN_CM 边距），
@@ -997,9 +1330,7 @@ export function recognizeFloorplan(gray: GrayImage, options: RecognizeOptions = 
   //   'auto' —— 三策略（开 / 闭+开 / 闭+开+去小连通域）分别打分，取候选墙质量最好的一版。
   // 用"候选墙平均置信度 + 长墙条数"打分，比只看墨迹占比稳：断墙被闭运算补上后分数会上升。
   const workingMask =
-    (options.maskStrategy ?? 'auto') === 'v1'
-      ? chooseWorkingMask(mask, minSide)
-      : chooseWorkingMaskV2(mask, minSide)
+    (options.maskStrategy ?? 'auto') === 'v1' ? chooseWorkingMask(mask, minSide) : chooseWorkingMaskV2(mask, minSide)
 
   const horizontal = bandsToSegments(extractBands(workingMask, 'h', minWallLengthPx), 'h')
   const vertical = bandsToSegments(extractBands(workingMask, 'v', minWallLengthPx), 'v')
@@ -1033,14 +1364,33 @@ export function recognizeFloorplan(gray: GrayImage, options: RecognizeOptions = 
       }
     }
   }
-  const minThickness = Math.max(2, medianThickness * 0.35)
-  const maxThickness = Math.max(medianThickness * 3.2, medianThickness + 4)
-  raw = raw.filter(
-    (segment) =>
-      segment.thickness >= minThickness &&
-      segment.thickness <= maxThickness &&
-      segment.to - segment.from >= minWallLengthPx,
+  // 墙厚分档：真实图纸常同时有 240mm 承重墙和 120mm 隔墙，用一维 k-means 聚成 2～3 档，
+  // 每档单独放行，避免"用全图中位数一刀切"把细隔墙当噪声删掉。
+  const thicknessBands = clusterThicknessBands(
+    longSegments.map((segment) => segment.thickness),
+    longSegments.length >= 40 ? 3 : 2,
   )
+  const inThicknessBand = (thickness: number): boolean => {
+    if (thicknessBands.length === 0) {
+      return (
+        thickness >= Math.max(2, medianThickness * 0.35) &&
+        thickness <= Math.max(medianThickness * 3.2, medianThickness + 4)
+      )
+    }
+    return thicknessBands.some((band) => thickness >= Math.max(2, band * 0.45) && thickness <= band * 1.9)
+  }
+  raw = raw.filter((segment) => inThicknessBand(segment.thickness) && segment.to - segment.from >= minWallLengthPx)
+
+  // 把每段墙的厚度吸到最近的档位上（±35% 内），让同一档的墙看起来一样粗，避免忽胖忽瘦。
+  if (thicknessBands.length > 0) {
+    for (const segment of raw) {
+      let nearest = thicknessBands[0]
+      for (const band of thicknessBands) {
+        if (Math.abs(segment.thickness - band) < Math.abs(segment.thickness - nearest)) nearest = band
+      }
+      if (Math.abs(segment.thickness - nearest) <= nearest * 0.35) segment.thickness = nearest
+    }
+  }
 
   if (raw.length === 0) {
     return emptyResult(gray, warnings, '没有在图片里找到水平的墙线，请换一张线条更清晰、正着拍的户型图。')
@@ -1077,8 +1427,9 @@ export function recognizeFloorplan(gray: GrayImage, options: RecognizeOptions = 
   // 候选图全局择优：按置信度从高到低贪心选墙，去掉"同一条线的两副面孔"（重复墙），
   // 同时保留真交叉（横竖墙相交不算冲突）。比原来的 collapseDuplicateWalls 更稳：
   // 后者只看几何重叠，遇到"一条粗墙被提取成两三条平行窄墙"就束手无策。
+  // 全图共用的积分图：去重和找窗都从这里读墨迹覆盖率，避免重复扫描整幅图。
+  const integral = buildIntegral(mask)
   if (options.dedupeWalls ?? true) {
-    const integral = buildIntegral(mask)
     const pool: Candidate[] = raw.map((segment) => ({
       orientation: segment.orientation,
       from: segment.from,
@@ -1102,7 +1453,13 @@ export function recognizeFloorplan(gray: GrayImage, options: RecognizeOptions = 
   // 画布上的"开口橙点"就不再亮起了。
   if (options.joinWalls ?? true) {
     const tolerance = Math.max(2, Math.round(medianThickness))
-    const toRaw = (wall: { orientation: 'h' | 'v'; from: number; to: number; cross: number; thickness: number }): RawSegment => ({
+    const toRaw = (wall: {
+      orientation: 'h' | 'v'
+      from: number
+      to: number
+      cross: number
+      thickness: number
+    }): RawSegment => ({
       orientation: wall.orientation,
       from: wall.from,
       to: wall.to,
@@ -1126,11 +1483,9 @@ export function recognizeFloorplan(gray: GrayImage, options: RecognizeOptions = 
   // 垂直段：长度方向 = y（减 top），厚度方向 = x（减 left）。
   const toCm = (segment: RawSegment): CmSegment => ({
     orientation: segment.orientation,
-    from:
-      (segment.orientation === 'h' ? segment.from - left : segment.from - top) * scale + MARGIN_CM,
+    from: (segment.orientation === 'h' ? segment.from - left : segment.from - top) * scale + MARGIN_CM,
     to: (segment.orientation === 'h' ? segment.to - left : segment.to - top) * scale + MARGIN_CM,
-    cross:
-      (segment.orientation === 'h' ? segment.cross - top : segment.cross - left) * scale + MARGIN_CM,
+    cross: (segment.orientation === 'h' ? segment.cross - top : segment.cross - left) * scale + MARGIN_CM,
     thickness: clamp(segment.thickness * scale, MIN_WALL_THICKNESS_CM, MAX_WALL_THICKNESS_CM),
   })
   const cmSegments = dropNoiseClusters(collapseDuplicateWalls(raw.map(toCm)))
@@ -1138,8 +1493,8 @@ export function recognizeFloorplan(gray: GrayImage, options: RecognizeOptions = 
   const wallHeight = clamp(options.wallHeight ?? DEFAULT_WALL_HEIGHT_CM, 200, 500)
   const doorsEnabled = options.detectDoors ?? true
   const split = doorsEnabled
-    ? extractDoors(cmSegments)
-    : { walls: cmSegments, doors: [] as DoorCandidate[] }
+    ? extractOpenings(cmSegments, mask, integral, scale, left, top)
+    : { walls: cmSegments, openings: [] as OpeningCandidate[] }
 
   const walls: RecognizedWall[] = []
   for (const segment of split.walls) {
@@ -1166,18 +1521,20 @@ export function recognizeFloorplan(gray: GrayImage, options: RecognizeOptions = 
     return emptyResult(gray, warnings, '识别到了线条，但没有一条够长够粗的墙，请确认这是一张顶视户型图。')
   }
 
-  // 门：缺口必须落在某堵墙上，且宽度合法。
+  // 门与窗：洞口必须落在某堵墙上，且宽度/尺寸合法。
   const openings: RecognizedOpening[] = []
   if (doorsEnabled) {
-    for (const door of split.doors) {
-      const width = door.to - door.from
-      if (width < MIN_DOOR_CM || width > MAX_DOOR_CM) continue
-      const centerCross = door.cross
-      const centerLength = (door.from + door.to) / 2
+    for (const candidate of split.openings) {
+      const width = candidate.to - candidate.from
+      const minWidth = candidate.kind === 'window' ? MIN_WINDOW_CM : MIN_DOOR_CM
+      const maxWidth = candidate.kind === 'window' ? MAX_WINDOW_CM : MAX_DOOR_CM
+      if (width < minWidth || width > maxWidth) continue
+      const centerCross = candidate.cross
+      const centerLength = (candidate.from + candidate.to) / 2
       let host: RecognizedWall | undefined
       for (const wall of walls) {
         const horizontal = wall.start.y === wall.end.y
-        if (horizontal !== (door.orientation === 'h')) continue
+        if (horizontal !== (candidate.orientation === 'h')) continue
         const cross = horizontal ? wall.start.y : wall.start.x
         if (Math.abs(cross - centerCross) > Math.max(6, wall.thickness)) continue
         const from = horizontal ? Math.min(wall.start.x, wall.end.x) : Math.min(wall.start.y, wall.end.y)
@@ -1190,29 +1547,39 @@ export function recognizeFloorplan(gray: GrayImage, options: RecognizeOptions = 
       const horizontal = host.start.y === host.end.y
       const hostFrom = horizontal ? Math.min(host.start.x, host.end.x) : Math.min(host.start.y, host.end.y)
       const offset = centerLength - width / 2 - hostFrom
-      const hostLength = horizontal
-        ? Math.abs(host.end.x - host.start.x)
-        : Math.abs(host.end.y - host.start.y)
+      const hostLength = horizontal ? Math.abs(host.end.x - host.start.x) : Math.abs(host.end.y - host.start.y)
       if (offset < 0 || offset + width > hostLength) continue
+      // 窗：宽 ≥180cm 按落地窗，否则普通窗（窗台 90、窗高 150）。
+      const size =
+        candidate.kind === 'window'
+          ? width >= FLOOR_WINDOW_WIDTH_CM
+            ? { height: FLOOR_WINDOW_HEIGHT_CM, sillHeight: FLOOR_WINDOW_SILL_CM }
+            : { height: WINDOW_HEIGHT_CM, sillHeight: WINDOW_SILL_CM }
+          : { height: Math.min(200, Math.round(wallHeight * 0.75)), sillHeight: 0 }
+      // plan-schema 要求 sillHeight + height ≤ 墙高，矮墙上的窗要压缩窗高。
+      const sillHeight = Math.min(size.sillHeight, Math.max(0, host.height - 20))
+      const height = Math.min(size.height, Math.max(20, host.height - sillHeight))
       openings.push({
         id: createId(),
         wallId: host.id,
-        type: 'door',
+        type: candidate.kind,
         offset: Math.round(offset * 10) / 10,
         width: Math.round(width * 10) / 10,
-        height: Math.min(200, Math.round(wallHeight * 0.75)),
-        sillHeight: 0,
+        height: Math.round(height),
+        sillHeight: Math.round(sillHeight),
       })
     }
   }
 
   // 房间分割：
-  //   'watershed'（默认）—— 距离场 + 多尺度种子 + 分水岭。门洞处距离场是一个鞍部，
+  //   'outline'（默认）—— 先用大墨迹连通域 + 墙线合成户型外壳，再按墙中线切房间。
+  //     真实图纸上最稳：家具/文字很多也不会把房间啃碎，房间面积能画到墙中线。
+  //   'watershed' —— 距离场 + 多尺度种子 + 分水岭。门洞处距离场是一个鞍部，
   //     分水岭正好在那里切一刀，即使墙上有 30–80px 门洞，也不会把两间房连成一片。
   //   'flood' —— 旧做法：把合并了门洞的墙重新栅格化，再对空白区域泛洪。
   const rooms: RecognizedRoom[] = []
   if (options.detectRooms ?? true) {
-    const roomMode = options.roomSegmentation ?? 'watershed'
+    const roomMode = options.roomSegmentation ?? 'outline'
     const minRoomAreaCm2 = options.minRoomAreaCm2 ?? 15000
     let roomIndex = 0
     const pushRoom = (outline: Array<{ x: number; y: number }>): void => {
@@ -1232,7 +1599,23 @@ export function recognizeFloorplan(gray: GrayImage, options: RecognizeOptions = 
       rooms.push({ id: createId(), name: `房间 ${roomIndex}`, polygon })
     }
 
-    if (roomMode === 'flood') {
+    if (roomMode === 'outline') {
+      // 0.15% 图幅面积 ≈ 1000×1145 图上 1700px：能滤掉文字和小家具，保留墙网与大家具。
+      const minComponentPx = Math.max(64, Math.round(working.width * working.height * 0.0015))
+      const roomMask = buildOutlineRoomMask(mask, split.walls, scale, left, top, minComponentPx)
+      const { labels, regions } = labelRoomRegions(roomMask)
+      const minAreaPx = minRoomAreaCm2 / (scale * scale)
+      // 短边不到 50cm 的"房间"是墙体之间的夹缝（双线墙空腔、墙厚误差），不是能住人的空间。
+      const minRoomSidePx = Math.max(6, Math.round(50 / scale))
+      for (const region of regions) {
+        if (region.area < minAreaPx) continue
+        // 双线画法的墙两根线之间会围出一条又长又窄的空腔，那不是房间：短边不到 1.6 倍墙厚就丢掉。
+        const regionWidth = region.right - region.left + 1
+        const regionHeight = region.bottom - region.top + 1
+        if (Math.min(regionWidth, regionHeight) < Math.max(minRoomSidePx, medianThickness * 1.6)) continue
+        pushRoom(simplifyPolygon(traceRegion(labels, roomMask.width, roomMask.height, region)))
+      }
+    } else if (roomMode === 'flood') {
       // 用合并过门洞的墙（split.walls）而不是原始断线：门洞两侧本来是一堵墙，
       // 补上缺口后房间才会被正确分开，否则整层会连成一个大房间。
       const closingSegments: RawSegment[] = split.walls.map((segment) => ({
@@ -1274,8 +1657,13 @@ export function recognizeFloorplan(gray: GrayImage, options: RecognizeOptions = 
     }
   }
 
+  if ((options.detectRoomLabels ?? true) && rooms.length > 0) {
+    const labels = recognizeRoomNames(mask, rooms, scale, left, top, MARGIN_CM)
+    for (const label of labels) rooms[label.index].name = label.name
+  }
+
   const furniture =
-    options.detectFurniture ?? true
+    (options.detectFurniture ?? true)
       ? detectFurniture(
           mask,
           { left, right, top, bottom },
@@ -1289,8 +1677,7 @@ export function recognizeFloorplan(gray: GrayImage, options: RecognizeOptions = 
 
   const widthCm = Math.round((spanWidth * scale + MARGIN_CM * 2) * 10) / 10
   const heightCm = Math.round((spanHeight * scale + MARGIN_CM * 2) * 10) / 10
-  const thicknessCm =
-    Math.round((walls.reduce((sum, wall) => sum + wall.thickness, 0) / walls.length) * 10) / 10
+  const thicknessCm = Math.round((walls.reduce((sum, wall) => sum + wall.thickness, 0) / walls.length) * 10) / 10
 
   if (walls.length >= 500) warnings.push('墙体数量已达上限，多余的墙被丢弃。')
   if (rooms.length === 0) warnings.push('没有识别出封闭房间，可能是墙线没有围合（比如门洞太多）。')
@@ -1346,6 +1733,179 @@ function rasterizeWalls(width: number, height: number, segments: RawSegment[], p
         if (index >= 0 && index < data.length) data[index] = 1
       }
     }
+  }
+  return { width, height, data }
+}
+
+/** 把 cm 空间的墙段画回像素掩膜；padPx 为额外膨胀，halfPx 可强制统一半宽（画墙中线用）。 */
+function rasterizeCmWalls(
+  width: number,
+  height: number,
+  walls: CmSegment[],
+  scale: number,
+  left: number,
+  top: number,
+  padPx: number,
+  halfPx?: number,
+): InkMask {
+  const data = new Uint8Array(width * height)
+  for (const wall of walls) {
+    const horizontal = wall.orientation === 'h'
+    const fromPx = (wall.from - MARGIN_CM) / scale + (horizontal ? left : top)
+    const toPx = (wall.to - MARGIN_CM) / scale + (horizontal ? left : top)
+    const crossPx = (wall.cross - MARGIN_CM) / scale + (horizontal ? top : left)
+    const half = halfPx ?? Math.max(1, Math.round(wall.thickness / scale / 2) + padPx)
+    // 画墙中线时两端各多画半个墙厚，保证 T/L 形接头处不留缝。
+    const extend = halfPx === undefined ? 0 : Math.max(2, Math.round(wall.thickness / scale / 2))
+    const along0 = Math.min(fromPx, toPx) - extend
+    const along1 = Math.max(fromPx, toPx) + extend
+    const x0 = Math.max(0, Math.floor(horizontal ? along0 : crossPx - half))
+    const x1 = Math.min(width - 1, Math.ceil(horizontal ? along1 : crossPx + half))
+    const y0 = Math.max(0, Math.floor(horizontal ? crossPx - half : along0))
+    const y1 = Math.min(height - 1, Math.ceil(horizontal ? crossPx + half : along1))
+    for (let y = y0; y <= y1; y += 1) {
+      for (let x = x0; x <= x1; x += 1) data[y * width + x] = 1
+    }
+  }
+  return { width, height, data }
+}
+
+/**
+ * 房间分割专用：把 roomMask（1=房间）里所有 4 连通区域都标出来，包括贴着图片边缘的房间。
+ * 不用 findRegions 是因为它会把"碰到图框"的区域当成图外丢掉——真实图纸经常在最上/最左
+ * 被裁掉一点，卧室就贴着边，用 findRegions 会整间房消失。
+ */
+function labelRoomRegions(roomMask: InkMask): { labels: Int32Array; regions: Region[] } {
+  const { width, height, data } = roomMask
+  const labels = new Int32Array(width * height).fill(-1)
+  const regions: Region[] = []
+  const stack: number[] = []
+  for (let start = 0; start < data.length; start += 1) {
+    if (!data[start] || labels[start] !== -1) continue
+    const label = regions.length
+    const region: Region = {
+      label,
+      area: 0,
+      left: start % width,
+      right: start % width,
+      top: Math.floor(start / width),
+      bottom: Math.floor(start / width),
+    }
+    labels[start] = label
+    stack.push(start)
+    while (stack.length > 0) {
+      const index = stack.pop() as number
+      const x = index % width
+      const y = (index - x) / width
+      region.area += 1
+      if (x < region.left) region.left = x
+      if (x > region.right) region.right = x
+      if (y < region.top) region.top = y
+      if (y > region.bottom) region.bottom = y
+      if (x > 0 && data[index - 1] && labels[index - 1] === -1) {
+        labels[index - 1] = label
+        stack.push(index - 1)
+      }
+      if (x < width - 1 && data[index + 1] && labels[index + 1] === -1) {
+        labels[index + 1] = label
+        stack.push(index + 1)
+      }
+      if (y > 0 && data[index - width] && labels[index - width] === -1) {
+        labels[index - width] = label
+        stack.push(index - width)
+      }
+      if (y < height - 1 && data[index + width] && labels[index + width] === -1) {
+        labels[index + width] = label
+        stack.push(index + width)
+      }
+    }
+    regions.push(region)
+  }
+  return { labels, regions }
+}
+
+/**
+ * 房间分割专用：把同一堵墙上 ≤ maxGapCm 的缺口（推拉门、无门套的过道口）也并起来，
+ * 这样阳台/过道不会和客厅连成一个巨大的多边形。只影响房间分割，不改墙体结果。
+ */
+function mergeCollinearGapsForRooms(walls: CmSegment[], maxGapCm: number): CmSegment[] {
+  const sorted = [...walls].sort((a, b) => {
+    if (a.orientation !== b.orientation) return a.orientation === 'h' ? -1 : 1
+    if (Math.abs(a.cross - b.cross) > 1e-6) return a.cross - b.cross
+    return a.from - b.from
+  })
+  const merged: CmSegment[] = []
+  for (const wall of sorted) {
+    const last = merged[merged.length - 1]
+    if (
+      last &&
+      last.orientation === wall.orientation &&
+      Math.abs(last.cross - wall.cross) <= Math.max(2, last.thickness) &&
+      wall.from >= last.from &&
+      wall.from - last.to <= maxGapCm
+    ) {
+      last.to = Math.max(last.to, wall.to)
+      last.thickness = Math.max(last.thickness, wall.thickness)
+      continue
+    }
+    merged.push({ ...wall })
+  }
+  return merged
+}
+
+/**
+ * 房间掩膜：先用"大墨迹连通域 + 最终墙线"合成户型外壳（挡住图外和文字/小家具），
+ * 再用墙中线（厚度 + 1px）把外壳切成房间。
+ *
+ * 为什么不直接对空白泛洪：真实图上家具/贴墙家具会把空白啃出很深的缺口，
+ * 房间多边形面积会少 1/3；按墙中线切分能让房间一直画到墙中线、把家具占位也算进房间。
+ */
+function buildOutlineRoomMask(
+  mask: InkMask,
+  walls: CmSegment[],
+  scale: number,
+  left: number,
+  top: number,
+  minComponentPx: number,
+): InkMask {
+  const { width, height } = mask
+  const ink = removeSmallComponents(mask, minComponentPx, 8)
+  const solid = rasterizeCmWalls(width, height, walls, scale, left, top, 0)
+  const sealed = new Uint8Array(width * height)
+  for (let index = 0; index < sealed.length; index += 1) {
+    sealed[index] = ink.data[index] || solid.data[index] ? 1 : 0
+  }
+  // 从图边泛洪求"图外"；剩下的就是户型外轮廓围住的区域（含墙和家具）。
+  const outside = new Uint8Array(width * height)
+  const stack: number[] = []
+  const push = (index: number): void => {
+    if (index >= 0 && index < sealed.length && !sealed[index] && !outside[index]) {
+      outside[index] = 1
+      stack.push(index)
+    }
+  }
+  for (let x = 0; x < width; x += 1) {
+    push(x)
+    push((height - 1) * width + x)
+  }
+  for (let y = 0; y < height; y += 1) {
+    push(y * width)
+    push(y * width + width - 1)
+  }
+  while (stack.length > 0) {
+    const index = stack.pop() as number
+    const x = index % width
+    if (x > 0) push(index - 1)
+    if (x < width - 1) push(index + 1)
+    if (index >= width) push(index - width)
+    if (index < width * (height - 1)) push(index + width)
+  }
+  // 隔断画在墙中线上（半宽 2px）：房间多边形因此能铺满户型外壳、面积算到墙中线。
+  // 推拉门/无门过道口（≤320cm）也补上，否则阳台和客厅会连成一整块。
+  const partitions = rasterizeCmWalls(width, height, mergeCollinearGapsForRooms(walls, 320), scale, left, top, 0, 2)
+  const data = new Uint8Array(width * height)
+  for (let index = 0; index < data.length; index += 1) {
+    data[index] = !outside[index] && !partitions.data[index] ? 1 : 0
   }
   return { width, height, data }
 }
@@ -1419,6 +1979,3 @@ export function applyRecognizedFloorplan(
     furniture,
   }
 }
-
-
-

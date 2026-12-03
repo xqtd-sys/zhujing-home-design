@@ -127,6 +127,13 @@ export const PlanDocumentSchema = z
           width: z.number().finite().positive().max(2000),
           depth: z.number().finite().positive().max(2000),
           height: z.number().finite().positive().max(2000),
+          /** 家具自定义颜色（#rrggbb）；省略时用素材默认色。 */
+          color: z
+            .string()
+            .regex(/^#[0-9a-fA-F]{6}$/, '家具颜色必须是 7 位十六进制色值')
+            .optional(),
+          /** 家具表面材质（材质库 id）；省略时按素材默认表面处理。 */
+          materialId: MaterialIdSchema.optional(),
           locked: z.boolean(),
           zIndex: z.number().int().min(-100000).max(100000),
         }),

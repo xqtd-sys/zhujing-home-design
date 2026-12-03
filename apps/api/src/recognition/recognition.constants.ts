@@ -1,0 +1,9 @@
+export const MAX_SAMPLE_SIDE = 1400
+export const MAX_IMAGE_PIXELS = MAX_SAMPLE_SIDE * MAX_SAMPLE_SIDE
+export const MAX_IMAGE_BYTES = 2 * 1024 * 1024
+export const MAX_REQUEST_BODY_BYTES = 3 * 1024 * 1024
+export const RECOGNITION_TIMEOUT_MS = 75_000
+export const USER_RATE_LIMIT_WINDOW_MS = 60_000
+export const USER_RATE_LIMIT_MAX = 5
+export const DEFAULT_RECOGNITION_MODEL = 'glm-4.1v-thinking-flash'
+export const DEFAULT_RECOGNITION_BASE_URL = 'https://open.bigmodel.cn/api/paas/v4'
